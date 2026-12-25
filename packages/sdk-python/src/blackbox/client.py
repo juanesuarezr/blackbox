@@ -30,6 +30,8 @@ from blackbox_engine.store import Store
 from blackbox_engine.types import Halt, Lease, RunStatus, StoreUnavailable
 from blackbox_policy import Policy
 
+from .models import SPEC, ModelProvider, complete
+
 T = TypeVar("T")
 
 POLL = 0.5  # seconds between two looks for work
@@ -186,7 +188,7 @@ class Blackbox:
             )
             hints = typing.get_type_hints(fn, include_extras=True)
             returns = TypeAdapter(hints["return"]) if "return" in hints else None
-            if name == "model":
+            if name == SPEC.name:
                 raise ValueError("'model' is the name of model calls in policies and the journal")
             _register(self._tools, fn)
             if effect == "write" and key is None:
@@ -249,6 +251,23 @@ class Blackbox:
             return executor.call(spec, {}, position)  # only reads what is recorded
 
         return _execution(f"step {name!r}").call(perform)
+
+    def model(
+        self,
+        providers: list[ModelProvider],
+        messages: list[dict],
+        validate: Callable[[dict], T],
+    ) -> T:
+        """Ask for a JSON object and return what `validate` makes of it.
+
+        Tries the providers in order, moving on after a failed request or two invalid answers:
+        those that are not a JSON object, or that make `validate` raise. ModelsExhausted means
+        that all of them failed. The answer is stored before it is returned, and a replay only
+        runs `validate` on it again, so `validate` must be deterministic.
+        """
+        return _execution("model").call(
+            lambda executor, position: complete(executor, position, providers, messages, validate)
+        )
 
     # Runs
 
