@@ -11,6 +11,16 @@ import yaml
 RULE_KEYS = {"name", "tool", "field", "op", "value", "effect"}
 
 
+class _Loader(yaml.SafeLoader):
+    """PyYAML keeps the last duplicate key, which would silently drop a limit."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = [str(key.value) for key, _ in node.value]
+        if len(keys) != len(set(keys)):
+            raise yaml.constructor.ConstructorError(None, None, "duplicate key", node.start_mark)
+        return super().construct_mapping(node, deep)
+
+
 @dataclass(frozen=True)
 class Action:
     tool: str
@@ -37,7 +47,7 @@ class Policy:
         """Load and validate a policy file. Raises ValueError if it is invalid."""
         raw = Path(path).read_bytes()
         try:
-            document = yaml.safe_load(raw)
+            document = yaml.load(raw, Loader=_Loader)
         except yaml.YAMLError as error:
             raise ValueError(f"{path}: invalid YAML: {error}") from error
         if (

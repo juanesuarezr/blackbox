@@ -113,7 +113,14 @@ def test_invalid_rule_fails_at_load(load, change):
 @pytest.mark.parametrize("text", [
     "", "[]", "rules:", "rules: {}", "rules: [1]", "rules: [", "rule: []",
     "rules: [{name: limit, tool: pay}]", f"rules: [{RULE}, {RULE}]",
+    f"rules: [{RULE}]\nrules: []",
+    "rules: [{name: r, tool: t, field: args.x, op: gt, value: 1, value: 9, effect: deny}]",
 ])
 def test_invalid_file_fails_at_load(load, text):
     with pytest.raises(ValueError):
         load(text)
+
+
+def test_text_amount_is_denied_even_when_the_rule_only_asks_for_approval(load):
+    policy = load("rules: [{name: r, tool: t, field: args.x, op: gt, value: 1, effect: require_approval}]")
+    assert policy.evaluate(Action("t", {"x": "60000"}, Decimal(0), Decimal(0))).effect == "deny"
