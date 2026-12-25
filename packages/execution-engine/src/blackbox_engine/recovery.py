@@ -1,0 +1,89 @@
+"""What a tool can do, what an error proves, and how to resolve an unknown outcome."""
+
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, Literal
+
+from .types import OpStatus, OpView
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """A tool and the capabilities of its provider.
+
+    `fn` is called as fn(args, idempotency_key); the key is None for a read. A write must send
+    one request: its error is taken to describe the whole call. `lookup` receives the same
+    idempotency key and returns the result, or None if the provider has no such operation; it
+    must raise if it cannot tell.
+
+    `settles_within` counts from just before the call, so it must also cover the time the call
+    can take: after it, "not found" is trusted and the action is sent again.
+    """
+
+    name: str
+    fn: Callable[[dict, str | None], Any]
+    effect: Literal["read", "write"]
+    key: Callable[[dict], str] | None = None
+    idempotent: bool = False
+    key_retention: float = 86400
+    lookup: Callable[[str], Any | None] | None = None
+    settles_within: float | None = None
+    spend: Callable[[dict], Decimal] | None = None
+    redact: frozenset[str] = frozenset()
+
+
+def classify_error(e: Exception) -> Literal["not_sent", "rejected", "throttled", "unknown"]:
+    """What the error proves about the effect. Anything not recognized is unknown."""
+    # An httpx error can only exist if httpx is loaded, so the engine need not depend on it.
+    httpx = sys.modules.get("httpx")
+    if httpx is None:
+        return "unknown"
+    if isinstance(e, httpx.ConnectError):
+        return "not_sent"
+    # After a redirect, the status says nothing about the request that was redirected.
+    if isinstance(e, httpx.HTTPStatusError) and not e.response.history:
+        status = e.response.status_code
+        if status == 429:
+            return "throttled"
+        if 400 <= status < 500 and status not in (408, 409, 425):
+            return "rejected"
+    return "unknown"
+
+
+def settled(spec: ToolSpec, op: OpView, looked_up_at: datetime | None) -> bool:
+    """Whether a lookup made at that time and finding nothing proves that nothing happened."""
+    return (
+        looked_up_at is not None
+        and spec.settles_within is not None
+        and looked_up_at >= op.last_sent_at + timedelta(seconds=spec.settles_within)
+    )
+
+
+def decide(
+    spec: ToolSpec,
+    op: OpView,
+    now: datetime,
+    looked_up_at: datetime | None,
+    max_attempts: int = 5,
+) -> Literal["resend", "lookup", "wait", "escalate"]:
+    """The next step for an operation whose outcome is unknown, or that a human cleared.
+
+    `looked_up_at` is when the last lookup that found nothing began. "wait" means to look up
+    again once `settles_within` has passed since the last send.
+    """
+    if op.status == OpStatus.CLEARED:
+        return "resend"
+    if op.attempts >= max_attempts:
+        return "escalate"
+    if spec.idempotent and now < op.first_sent_at + timedelta(seconds=spec.key_retention):
+        return "resend"
+    if spec.lookup is None:
+        return "escalate"
+    if looked_up_at is None:
+        return "lookup"
+    if spec.settles_within is None:
+        return "escalate"
+    return "resend" if settled(spec, op, looked_up_at) else "wait"
