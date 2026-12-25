@@ -192,9 +192,16 @@ class Store:
 
     # Leases
 
-    def claim(self, owner: str, ttl: float, run_id: str | None = None) -> Lease | None:
+    def claim(
+        self,
+        owner: str,
+        ttl: float,
+        run_id: str | None = None,
+        agents: list[str] | None = None,
+    ) -> Lease | None:
         """Take a run that is pending, abandoned or due to wake. None if there is none.
 
+        `run_id` and `agents` limit which runs are considered.
         A run locked by another transaction at this instant is skipped, so None may be transient.
         """
         with self._tx() as conn:
@@ -206,6 +213,7 @@ class Store:
                            OR status = 'RUNNING' AND lease_expires_at <= clock_timestamp()
                            OR status = 'WAITING_OPERATION' AND wake_at <= clock_timestamp())
                       AND (%(run_id)s::text IS NULL OR run_id = %(run_id)s)
+                      AND (%(agents)s::text[] IS NULL OR agent = ANY(%(agents)s))
                     ORDER BY updated_at LIMIT 1
                     FOR UPDATE SKIP LOCKED
                 )
@@ -215,7 +223,7 @@ class Store:
                 FROM candidate WHERE runs.run_id = candidate.run_id
                 RETURNING runs.run_id, lease_epoch
                 """,
-                {"run_id": run_id, "owner": owner, "ttl": ttl},
+                {"run_id": run_id, "agents": agents, "owner": owner, "ttl": ttl},
             ).fetchone()
             if row is None:
                 return None

@@ -155,6 +155,14 @@ def test_two_workers_claim_two_runs(make_store):
     assert {lease.run_id for lease in leases} == ids
 
 
+def test_claim_can_be_limited_to_some_agents(store):
+    store.create_run("a", {})
+    wanted = store.create_run("b", {})
+    assert store.claim("w", 30, agents=["c"]) is None
+    assert store.claim("w", 30, agents=["b", "c"]).run_id == wanted
+    assert store.claim("w", 30, agents=["b", "c"]) is None
+
+
 def test_expired_lease_is_reclaimed_with_higher_epoch(store):
     old = leased(store, ttl=0.05)
     time.sleep(0.1)
