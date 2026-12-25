@@ -1,0 +1,66 @@
+"""What goes wrong, where and when."""
+
+import re
+from typing import Annotated, Literal
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+Action = Literal[
+    "drop_request",
+    "drop_response",
+    "delay_request",
+    "delay_response",
+    "duplicate_request",
+    "error_503",
+    "kill_before",
+    "kill_after",
+    "stop_after",
+    "clear_context",
+]
+
+FOREVER = 2**31  # `times` for a permanent fault
+
+
+def _regex(value: str) -> str:
+    try:
+        re.compile(value)
+    except re.error as error:
+        raise ValueError(f"invalid regex: {error}") from error
+    return value
+
+
+class Fault(BaseModel):
+    """Fires on matching requests number `nth` to `nth + times - 1`, counted per token.
+
+    `delay_s` is how long delay_request, delay_response and stop_after hold. On kill_before
+    it means late delivery: the worker dies at once and its request still reaches the
+    upstream `delay_s` later. With 0, kill_before never forwards the request.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    match: Annotated[str, AfterValidator(_regex)]  # searched in the path, without the query
+    nth: int = Field(1, ge=1)
+    action: Action
+    delay_s: float = Field(0, ge=0, allow_inf_nan=False)
+    times: int = Field(1, ge=1)
+
+    @model_validator(mode="after")
+    def _delay_has_a_meaning(self):
+        if self.delay_s and self.action not in (
+            "delay_request",
+            "delay_response",
+            "stop_after",
+            "kill_before",
+        ):
+            raise ValueError(f"delay_s has no effect on {self.action}")
+        return self
+
+
+class FaultPlan(BaseModel):
+    """If several faults fire on one request, the first listed is applied; all of them count it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    faults: list[Fault]
+    latency_ms: int = Field(0, ge=0)  # added before each forwarded request
