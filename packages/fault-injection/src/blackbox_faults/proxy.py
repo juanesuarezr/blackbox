@@ -8,8 +8,15 @@ Control API:
 Clients send X-Run-Token, and X-Worker-Pid to say which registered worker is asking. Without a
 registered pid a kill, stop or clear fault signals nobody; the rest of the fault still applies.
 
-In the log, `status` is what the proxy answered, or null if it cut the connection, and
-`duration_ms` is null while the request is still in progress, including a late delivery.
+`match` ignores the HTTP method, so status lookups on a path count like the action itself.
+Agent variants make different numbers of lookups and retries, so nth > 1 or times > 1 on
+payments hits each variant at a different point: do not compare variants with such a plan.
+
+In the log:
+    status       what the client was sent; null if the connection was cut or it had already left
+    signalled    whether a signal reached a live worker; false on a kill, stop or clear fault
+                 means the planned fault did not happen (upstream down, worker gone, no valid pid)
+    duration_ms  null while in progress, including a late delivery or a freeze
 
 Run it with uvicorn, on the same host and user as the workers it signals.
 """
@@ -22,6 +29,7 @@ import signal
 import time
 from collections import defaultdict
 from contextlib import suppress
+from pathlib import Path
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -80,14 +88,18 @@ class Run:
                     fired = fault
         return fired
 
-    def signal(self, pid: int | None, signum: int) -> None:
+    def signal(self, pid: int | None, signum: int) -> bool:
+        """Signal a registered pid. False if no live process received it."""
         if pid not in self.pids:
-            return
+            return False
+        delivered = False
         with suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, signum)
-            if signum != signal.SIGKILL:
-                return
-        self.pids.discard(pid)  # dead: the OS may give this pid to an unrelated process
+            if not _is_zombie(pid):
+                os.kill(pid, signum)
+                delivered = True
+        if not delivered or signum == signal.SIGKILL:
+            self.pids.discard(pid)  # dead: the OS may give this pid to an unrelated process
+        return delivered
 
 
 def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
@@ -165,11 +177,14 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             "status": None,
             "fault": None,
             "pid": pid,
+            "signalled": False,
         }
         run.log.append(entry)
 
         async def respond(status: int, response_headers: list, content: bytes) -> None:
-            entry["status"] = status
+            # uvicorn silently drops a response to a client that left; ASGI has no way to ask.
+            if not send.__self__.transport.is_closing():
+                entry["status"] = status
             await send(
                 {"type": "http.response.start", "status": status, "headers": response_headers}
             )
@@ -190,7 +205,7 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
                     503, [(b"content-type", b"application/json")], b'{"detail":"injected fault"}'
                 )
             if action == "kill_before":
-                run.signal(pid, signal.SIGKILL)
+                entry["signalled"] = run.signal(pid, signal.SIGKILL)
                 await _cut(receive, send)
                 if not delay_s:
                     return
@@ -206,22 +221,24 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
                 with suppress(httpx.HTTPError):  # the first response is already in hand
                     await forward(scope, body)
             elif action == "kill_after":
-                run.signal(pid, signal.SIGKILL)
+                entry["signalled"] = run.signal(pid, signal.SIGKILL)
                 return await _cut(receive, send)
             elif action == "drop_response":
                 return await _cut(receive, send)
             elif action == "delay_response":
                 await asyncio.sleep(delay_s)
             elif action == "stop_after":
-                run.signal(pid, signal.SIGSTOP)
+                entry["signalled"] = run.signal(pid, signal.SIGSTOP)
                 try:
-                    await asyncio.sleep(delay_s)
+                    # Into the frozen worker's socket, where a real pause would leave it.
+                    await respond(*response)
+                    return await asyncio.sleep(delay_s)
                 finally:
                     run.signal(pid, signal.SIGCONT)
             elif action == "clear_context":
                 # Before the response, so the worker's handler runs before it can use the result.
                 # SIGUSR1 kills a worker that has no handler for it.
-                run.signal(pid, signal.SIGUSR1)
+                entry["signalled"] = run.signal(pid, signal.SIGUSR1)
             await respond(*response)
         except httpx.HTTPError as error:
             # An upstream that breaks the connection looks like one: no invented 502.
@@ -237,6 +254,15 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             await handle(scope, receive, send)
 
     return app
+
+
+def _is_zombie(pid: int) -> bool:
+    """os.kill succeeds on a dead process its parent has not reaped yet, so ask first."""
+    os.getpgid(pid)  # macOS raises ProcessLookupError here for a zombie; Linux does not
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
+    except FileNotFoundError:  # no /proc on macOS
+        return False
 
 
 def _invalid(error: ValidationError) -> Response:

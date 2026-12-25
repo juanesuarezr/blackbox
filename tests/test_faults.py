@@ -191,6 +191,7 @@ def test_delay_request_arrives_after_the_client_timed_out(env):
     wait_until(lambda: env.effects)
     wait_until(lambda: env.log()[0]["duration_ms"] is not None)
     assert env.log()[0]["duration_ms"] >= 1000
+    assert env.log()[0]["status"] is None  # nobody was there to receive the 201
 
 
 def test_delay_request_arrives_after_the_client_died(env):
@@ -202,6 +203,8 @@ def test_delay_request_arrives_after_the_client_died(env):
     worker.wait()
     assert env.effects == []
     wait_until(lambda: env.effects)
+    wait_until(lambda: env.log()[0]["duration_ms"] is not None)
+    assert env.log()[0]["status"] is None
 
 
 def test_delay_response_forwards_at_once(env):
@@ -214,6 +217,8 @@ def test_delay_response_forwards_at_once(env):
     env.plan(Fault(match="pay", action="delay_response", delay_s=1))
     assert call(env.worker(timeout=0.2)) == "ReadTimeout"
     assert len(env.effects) == 2
+    wait_until(lambda: env.log()[1]["duration_ms"] is not None)
+    assert [e["status"] for e in env.log()] == [201, None]
 
 
 @pytest.mark.parametrize(("action", "effects"), [("kill_before", 0), ("kill_after", 1)])
@@ -226,7 +231,10 @@ def test_kill(env, action, effects):
 
     # The fault was consumed: a restarted worker under the same token gets through.
     assert call(env.worker()).startswith("201 ")
-    assert [(e["fault"], e["status"]) for e in env.log()] == [(action, None), (None, 201)]
+    assert [(e["fault"], e["status"], e["signalled"]) for e in env.log()] == [
+        (action, None, True),
+        (None, 201, False),
+    ]
 
 
 def test_kill_before_with_a_delay_delivers_after_death(env):
@@ -247,6 +255,15 @@ def test_stop_after_freezes_then_resumes(env):
     assert len(env.effects) == 1
     assert worker.stdout.readline() == "201 upstream-1 False\n"
     assert time.monotonic() - env.effects[0].at >= 0.95
+
+
+def test_a_freeze_longer_than_the_client_timeout_still_delivers(env):
+    env.plan(Fault(match="pay", action="stop_after", delay_s=1.5))
+    worker = env.worker(timeout=0.5)
+    assert call(worker) == "201 upstream-1 False"
+    assert time.monotonic() - env.effects[0].at >= 1.45
+    wait_until(lambda: env.log()[0]["duration_ms"] is not None)
+    assert (env.log()[0]["status"], env.log()[0]["signalled"]) == (201, True)
 
 
 def test_clear_context_signals_before_the_response(env):
@@ -296,7 +313,11 @@ def test_only_the_registered_pid_that_asked_is_signalled(env):
     stranger = env.worker(register=False)
     assert call(stranger) in CUT
     assert stranger.poll() is None and first.poll() is None
-    assert [e["pid"] for e in env.log()] == [first.pid, second.pid, None]
+    assert [(e["pid"], e["signalled"]) for e in env.log()] == [
+        (first.pid, False),
+        (second.pid, True),
+        (None, False),
+    ]
 
 
 def test_a_pid_registered_for_another_token_is_not_signalled(env):
@@ -311,16 +332,21 @@ def test_unsafe_pids_are_rejected(env, pid):
     assert env.register(pid).status_code == 422
 
 
+@pytest.mark.parametrize("reaped", [True, False])
 @pytest.mark.parametrize("action", ["kill_before", "kill_after", "stop_after", "clear_context"])
-def test_a_pid_that_already_exited_does_not_break_the_proxy(env, action):
+def test_a_pid_that_already_exited_does_not_break_the_proxy(env, action, reaped):
     gone = env.worker()
     gone.kill()
-    gone.wait()
+    if reaped:
+        gone.wait()
+    else:
+        wait_until(lambda: state(gone) == "Z")
     env.plan(Fault(match="pay", action=action))
     worker = env.worker(register=False, pid=gone.pid)
     outcome = call(worker)
     assert outcome in CUT if "kill" in action else outcome == "201 upstream-1 False"
     assert call(worker).startswith("201 ")
+    assert env.log()[0]["fault"] == action and not env.log()[0]["signalled"]
 
 
 def test_forwards_faithfully_without_hop_by_hop_headers(env):
@@ -437,6 +463,7 @@ def test_log(env):
         "status": None,
         "fault": "drop_response",
         "pid": worker.pid,
+        "signalled": False,
     }
     assert (served["status"], served["fault"]) == (201, None)
     assert env.log("unknown") == []
@@ -445,8 +472,16 @@ def test_log(env):
 def test_an_unreachable_upstream_is_a_transport_error():
     with socket.create_server(("127.0.0.1", 0)) as sock:
         port = sock.getsockname()[1]
-    with proxy_server(f"http://127.0.0.1:{port}") as url, pytest.raises(httpx.TransportError):
-        httpx.get(url, trust_env=False)
+    with proxy_server(f"http://127.0.0.1:{port}") as url:
+        env = Env(url, [])
+        try:
+            env.plan(Fault(match="pay", action="kill_after"))
+            worker = env.worker()
+            assert call(worker) in CUT
+            assert worker.poll() is None
+            assert env.log()[0]["fault"] == "kill_after" and not env.log()[0]["signalled"]
+        finally:
+            env.close()
 
 
 @pytest.mark.parametrize(
