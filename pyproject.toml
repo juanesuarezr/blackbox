@@ -1,0 +1,15 @@
+[tool.uv.workspace]
+members = ["packages/*", "apps/demo", "apps/dashboard/server", "benchmarks"]
+
+[tool.uv.sources]
+blackbox = { workspace = true }
+blackbox-demo = { workspace = true }
+blackbox-engine = { workspace = true }
+blackbox-faults = { workspace = true }
+blackbox-policy = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

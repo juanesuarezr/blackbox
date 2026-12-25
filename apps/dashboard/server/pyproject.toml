@@ -1,0 +1,16 @@
+[project]
+name = "blackbox-dashboard"
+version = "0.1.0"
+description = "BLACKBOX dashboard API"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "blackbox-engine",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "uvicorn>=0.30",
+]
+
+[build-system]
+requires = ["uv_build>=0.12,<0.13"]
+build-backend = "uv_build"

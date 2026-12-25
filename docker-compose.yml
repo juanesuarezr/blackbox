@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: blackbox
+      POSTGRES_PASSWORD: blackbox
+      POSTGRES_DB: blackbox
+    ports:
+      - "127.0.0.1:54329:5432"
+    healthcheck:
+      # Over TCP: the image's init-time server only listens on the socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "blackbox"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
