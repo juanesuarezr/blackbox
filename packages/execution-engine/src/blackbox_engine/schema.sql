@@ -1,6 +1,7 @@
 -- Applied by Store.migrate() with search_path set to the target schema.
 -- json, not jsonb: replay must return exactly what was stored, and jsonb reorders keys,
 -- turns 1e22 into an integer and rejects \u0000.
+-- Free text (error, reason, decided_by, note) is json too: text cannot hold every Python string.
 
 CREATE TABLE IF NOT EXISTS runs (
     run_id           text PRIMARY KEY,
@@ -9,7 +10,7 @@ CREATE TABLE IF NOT EXISTS runs (
     labels           json NOT NULL,
     status           text NOT NULL DEFAULT 'PENDING',
     result           json,
-    error            json, -- a string; json so that any exception text can be stored
+    error            json, -- a string, see above
     lease_owner      text,
     lease_epoch      integer NOT NULL DEFAULT 0,
     lease_expires_at timestamptz,
@@ -52,12 +53,12 @@ CREATE TABLE IF NOT EXISTS approvals (
     tool         text NOT NULL,
     business_key text, -- the operation this decision resolves, if any
     args         json NOT NULL,
-    reason       text NOT NULL,
+    reason       json NOT NULL,
     created_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
     approved     boolean,
-    decided_by   text,
+    decided_by   json,
     decided_at   timestamptz,
-    note         text,
+    note         json,
     result       json
 );
 CREATE INDEX IF NOT EXISTS approvals_by_run ON approvals (run_id, position);

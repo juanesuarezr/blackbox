@@ -1,3 +1,7 @@
+import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,6 +74,15 @@ def op(status, result=None, args_hash="h", key="po:1"):
 
 def start(store, lease, position=0, **kwargs):
     return store.append(lease, "call_started", {}, position, op("STARTED", **kwargs), True)
+
+
+def insert_op(raw, lease):
+    """Create the operation of a rival run and leave it uncommitted."""
+    raw.execute(
+        "INSERT INTO operations (tool, business_key, run_id, position, args_hash, status)"
+        " VALUES ('pay', 'po:1', %s, 0, 'h', 'STARTED')",
+        [lease.run_id],
+    )
 
 
 def wait_until_blocked(raw):
@@ -316,11 +329,7 @@ def test_two_runs_racing_for_one_key_have_one_winner(make_store):
 @pytest.mark.parametrize("rival_commits", [True, False])
 def test_insert_waits_for_an_uncommitted_rival(store, raw, rival_commits):
     mine, rival = leased(store), leased(store)
-    raw.execute(
-        "INSERT INTO operations (tool, business_key, run_id, position, args_hash, status)"
-        " VALUES ('pay', 'po:1', %s, 0, 'h', 'STARTED')",
-        [rival.run_id],
-    )
+    insert_op(raw, rival)
     with ThreadPoolExecutor(1) as pool:
         future = pool.submit(start, store, mine)
         try:
@@ -333,6 +342,38 @@ def test_insert_waits_for_an_uncommitted_rival(store, raw, rival_commits):
         else:
             future.result(5)
     assert store.get_op("pay", "po:1").run_id == (rival if rival_commits else mine).run_id
+
+
+def test_lease_that_expires_during_the_wait_cannot_start(store, raw):
+    lease, rival = leased(store, ttl=1), leased(store)
+    insert_op(raw, rival)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(start, store, lease)
+        try:
+            wait_until_blocked(raw)
+            time.sleep(1.1)
+        finally:
+            raw.rollback()
+        with pytest.raises(LeaseLost):
+            future.result(5)
+    assert store.get_op("pay", "po:1") is None
+    assert len(store.events(lease.run_id)) == 2
+
+
+def test_sent_time_is_not_older_than_the_wait(store, raw):
+    lease, rival = leased(store), leased(store)
+    insert_op(raw, rival)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(start, store, lease)
+        try:
+            wait_until_blocked(raw)
+            time.sleep(0.2)
+            released = raw.execute("SELECT clock_timestamp()").fetchone()[0]
+        finally:
+            raw.rollback()
+        future.result(5)
+    sent = store.get_op("pay", "po:1")
+    assert released <= sent.first_sent_at <= sent.last_sent_at
 
 
 def test_failed_op_is_taken_over_with_higher_generation_by_one_run(make_store):
@@ -368,9 +409,23 @@ def test_unresolved_op_of_a_dead_run_can_be_recovered(store):
     store.finish(owner, RunStatus.NONDETERMINISTIC)
     with pytest.raises(OpConflict):
         start(store, other, args_hash="different")
-    store.append(other, "call_committed", {}, 4, op("COMMITTED", "found"))
+    # Whoever read "no operation" must learn about the doubt before it can send or reject.
+    for blind in ("STARTED", "FAILED"):
+        with pytest.raises(OpConflict):
+            store.append(other, "x", {}, 4, op(blind))
+    store.append(other, "call_unknown", {}, 4, op("UNKNOWN"))
+    start(store, other, 4)
     recovered = store.get_op("pay", "po:1")
-    assert (recovered.run_id, recovered.position, recovered.generation) == (other.run_id, 4, 1)
+    assert (recovered.run_id, recovered.position) == (other.run_id, 4)
+    assert (recovered.generation, recovered.attempts) == (1, 2)
+
+
+def test_lookup_result_of_a_dead_run_can_be_adopted(store):
+    owner, other = leased(store), leased(store)
+    start(store, owner)
+    store.finish(owner, RunStatus.NONDETERMINISTIC)
+    store.append(other, "call_committed", {}, 4, op("COMMITTED", "found"))
+    assert store.get_op("pay", "po:1").result == "found"
 
 
 # Approvals
@@ -460,6 +515,18 @@ def test_approval_can_be_decided_once(make_store):
         assert [e.type for e in a.events(lease.run_id)].count("approval_decided") == 1
 
 
+def test_approval_text_survives_any_string(store):
+    text = "boom \x00 \ud800 ñ"
+    lease = leased(store)
+    start(store, lease)
+    approval = store.request_approval(lease, 0, "pay", {"memo": text}, text, "unknown")
+    assert store.get_op("pay", "po:1").status is OpStatus.NEEDS_HUMAN
+    store.decide_approval(approval, False, text, text)
+    decision = store.get_decision(lease.run_id, 0, "unknown")
+    assert (decision.reason, decision.decided_by, decision.note) == (text, text, text)
+    assert decision.args == {"memo": text}
+
+
 def test_unknown_approval_id_is_a_KeyError(store):
     with pytest.raises(KeyError):
         store.decide_approval("nope", True, "ana")
@@ -504,3 +571,58 @@ def test_connection_lost_mid_transaction_writes_nothing(store, raw):
             raw.rollback()
     assert store.get_op("pay", "po:1") is None
     assert start(store, lease) == 3
+
+
+FROZEN_WORKER = """
+import sys
+from blackbox_engine.store import Store
+from blackbox_engine.types import OpChange, OpStatus, StoreUnavailable
+
+store = Store(*sys.argv[1:])
+lease = store.claim("frozen", 0.5)
+try:
+    with store._tx() as conn:
+        store._fence(conn, lease)
+        store._change_op(conn, lease.run_id, 0, OpChange("pay", "po:1", "h", OpStatus.STARTED))
+        print("locked", flush=True)
+        sys.stdin.readline()
+        store._journal(conn, lease.run_id, "call_started", {}, 0)
+except StoreUnavailable:
+    print("unavailable", flush=True)
+"""
+
+
+def test_process_frozen_in_a_transaction_releases_its_locks(store, dsn, schema):
+    run_id = store.create_run("agent", {})
+    worker = subprocess.Popen(
+        [sys.executable, "-c", FROZEN_WORKER, dsn, schema],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert worker.stdout.readline() == "locked\n"
+        os.kill(worker.pid, signal.SIGSTOP)
+        deadline = time.monotonic() + 5
+        while (lease := store.claim("b", 30, run_id)) is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert lease is not None and lease.epoch == 2
+        start(store, lease)
+        os.kill(worker.pid, signal.SIGCONT)
+        assert worker.communicate("go\n", timeout=5)[0] == "unavailable\n"
+    finally:
+        worker.kill()
+        worker.communicate()
+    assert store.get_op("pay", "po:1").attempts == 1
+    assert [e.type for e in store.events(run_id)] == [
+        "run_created", "run_claimed", "run_claimed", "call_started"
+    ]
+
+
+@pytest.mark.parametrize(
+    "breakage", ["SET default_transaction_read_only = on", "SET search_path TO nowhere"]
+)
+def test_any_server_failure_halts_and_the_next_call_reconnects(store, breakage):
+    lease = leased(store)
+    store._conn.execute(breakage)
+    with pytest.raises(StoreUnavailable):
+        store.append(lease, "note", {})
+    assert store.append(lease, "note", {}) == 3

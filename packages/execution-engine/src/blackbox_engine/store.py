@@ -71,9 +71,13 @@ class Store:
     Every write is one synchronously committed transaction. Data that Postgres or JSON cannot
     represent raises TypeError or ValueError and writes nothing.
 
-    StoreUnavailable leaves the outcome of a write in doubt; the next call reconnects. If a
-    retry finds that the first try was committed, it raises OpConflict with your own operation
-    in that state (outcomes in append), LeaseLost (finish, request_approval) or ApprovalConflict.
+    StoreUnavailable means that Postgres failed in any way, so the outcome of a write is in
+    doubt. The next call reconnects. Retrying a write whose first try was in fact committed:
+    - append of COMMITTED or FAILED raises OpConflict, with your own operation in that state.
+    - append of STARTED, UNKNOWN or no operation succeeds and journals the event twice. STARTED
+      also counts one more attempt.
+    - finish and request_approval raise LeaseLost, as they also do after a real takeover.
+    - decide_approval raises ApprovalConflict.
     """
 
     def __init__(self, dsn: str, schema: str = "blackbox"):
@@ -84,9 +88,12 @@ class Store:
 
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+            self._disconnect()
+
+    def _disconnect(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
 
     def _connection(self) -> psycopg.Connection:
         if self._conn is not None:
@@ -94,11 +101,12 @@ class Store:
                 self._conn.execute("SELECT 1")  # nothing is in doubt yet, so replacing it is safe
                 return self._conn
             except psycopg.Error:
-                self._conn.close()
-                self._conn = None
+                self._disconnect()
         conn = psycopg.connect(self._dsn, autocommit=True, row_factory=dict_row, connect_timeout=5)
         try:
             conn.execute("SET synchronous_commit = on")
+            # Frees the row locks of a worker frozen or cut off inside a transaction.
+            conn.execute("SET idle_in_transaction_session_timeout = '1s'")
             conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(self._schema)))
         except BaseException:
             conn.close()
@@ -113,10 +121,13 @@ class Store:
                 conn = self._connection()
                 with conn.transaction():
                     yield conn
-            except (psycopg.OperationalError, psycopg.InterfaceError) as error:
-                raise StoreUnavailable(str(error)) from error
             except psycopg.DataError as error:
                 raise ValueError(str(error)) from error
+            except psycopg.Error as error:
+                # All of them, or an agent's `except Exception` could swallow a lost write. The
+                # connection may lead to a server that is now read-only, so do not keep it.
+                self._disconnect()
+                raise StoreUnavailable(str(error)) from error
 
     def migrate(self) -> None:
         with self._tx() as conn:
@@ -229,15 +240,19 @@ class Store:
             " WHERE run_id = %s FOR NO KEY UPDATE",
             [lease.epoch, lease.run_id],
         ).fetchone()
-        held = row is not None and row["held"]
-        if held and require_live:
-            # A separate statement, so the clock is read after any wait for the lock.
-            held = conn.execute(
-                "SELECT lease_expires_at > clock_timestamp() AS live FROM runs WHERE run_id = %s",
-                [lease.run_id],
-            ).fetchone()["live"]
-        if not held:
+        if row is None or not row["held"]:
             raise LeaseLost(f"run {lease.run_id}: epoch {lease.epoch} no longer holds the lease")
+        if require_live:
+            self._check_live(conn, lease)
+
+    def _check_live(self, conn: psycopg.Connection, lease: Lease) -> None:
+        # A separate statement, so the clock is read after any wait for a lock.
+        row = conn.execute(
+            "SELECT lease_expires_at > clock_timestamp() AS live FROM runs WHERE run_id = %s",
+            [lease.run_id],
+        ).fetchone()
+        if not row["live"]:
+            raise LeaseLost(f"run {lease.run_id}: the lease of epoch {lease.epoch} expired")
 
     # Journal
 
@@ -271,7 +286,8 @@ class Store:
 
         Raises OpConflict, writing nothing, if the operation does not allow the change: another
         active run owns it (including losing the race to create it), its arguments differ, or
-        its status forbids it. An unresolved operation of a finished run may be taken over.
+        its status forbids it. An unresolved operation of a finished run may be taken over, but
+        only as UNKNOWN or COMMITTED: a new owner must face the doubt before it sends.
 
         Read get_op() after a STARTED append to learn the generation: from then on no other run
         can change it.
@@ -282,6 +298,8 @@ class Store:
                 if position is None:
                     raise ValueError("an operation change needs a position")
                 self._change_op(conn, lease.run_id, position, op)
+                if require_live:
+                    self._check_live(conn, lease)  # it may have expired waiting for a rival
             return self._journal(conn, lease.run_id, type, data, position)
 
     def _change_op(
@@ -296,6 +314,13 @@ class Store:
                 [change.tool, change.business_key, run_id, position, change.args_hash],
             ).fetchone()
             if created:
+                # The column defaults were computed before the wait.
+                conn.execute(
+                    "UPDATE operations SET first_sent_at = clock_timestamp(),"
+                    " last_sent_at = clock_timestamp()"
+                    " WHERE tool = %s AND business_key = %s",
+                    [change.tool, change.business_key],
+                )
                 return
         row = conn.execute(
             f"SELECT {_columns(OpView)} FROM operations"
@@ -313,7 +338,10 @@ class Store:
                 change.args_hash != current.args_hash
                 or current.run_id != run_id
                 and current.status != OpStatus.CLEARED
-                and not self._is_final(conn, current.run_id)
+                and (
+                    change.status in (OpStatus.STARTED, OpStatus.FAILED)
+                    or not self._is_final(conn, current.run_id)
+                )
             )
         ):
             raise OpConflict(current)
@@ -426,7 +454,7 @@ class Store:
             conn.execute(
                 "INSERT INTO approvals (id, run_id, position, kind, tool, business_key, args, reason)"
                 " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                [approval_id, lease.run_id, position, kind, tool, business_key, _json(args), reason],
+                [approval_id, lease.run_id, position, kind, tool, business_key, _json(args), _json(reason)],
             )
             conn.execute(
                 "UPDATE runs SET status = %s, lease_expires_at = NULL WHERE run_id = %s",
@@ -470,7 +498,7 @@ class Store:
             conn.execute(
                 "UPDATE approvals SET approved = %s, decided_by = %s, note = %s, result = %s,"
                 " decided_at = clock_timestamp() WHERE id = %s",
-                [approved, by, note, _json(result), id],
+                [approved, _json(by), _json(note), _json(result), id],
             )
             conn.execute(
                 "UPDATE runs SET status = 'PENDING' WHERE run_id = %s", [approval["run_id"]]
@@ -486,8 +514,9 @@ class Store:
                         approval["business_key"],
                     ],
                 )
-                # Wakes every sleeping run: a spurious wake only makes it look again. A locked
-                # one is being claimed or woken already; waiting for it could deadlock.
+                # Wakes every sleeping run: a spurious wake only makes it look again. Best effort:
+                # a run locked right now, or whose finish() is not committed yet, is missed and
+                # sleeps until its own wake_after. Waiting for the lock could deadlock.
                 conn.execute(
                     "UPDATE runs SET wake_at = clock_timestamp() WHERE run_id IN"
                     " (SELECT run_id FROM runs WHERE status = 'WAITING_OPERATION'"
