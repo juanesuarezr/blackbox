@@ -102,6 +102,7 @@ version = "0.1.0"
 source = { editable = "apps/demo" }
 dependencies = [
     { name = "blackbox" },
+    { name = "blackbox-dashboard" },
     { name = "blackbox-faults" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -112,6 +113,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "blackbox", editable = "packages/sdk-python" },
+    { name = "blackbox-dashboard", editable = "apps/dashboard/server" },
     { name = "blackbox-faults", editable = "packages/fault-injection" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },

@@ -3,6 +3,7 @@ members = ["packages/*", "apps/demo", "apps/dashboard/server", "benchmarks"]
 
 [tool.uv.sources]
 blackbox = { workspace = true }
+blackbox-dashboard = { workspace = true }
 blackbox-demo = { workspace = true }
 blackbox-engine = { workspace = true }
 blackbox-faults = { workspace = true }
