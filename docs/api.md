@@ -16,7 +16,8 @@ The examples are real responses. `…` marks what was cut. The web build is serv
 - 503 `{"detail": "the database is unavailable"}`: try again later. After a 503 to a decision,
   read the approval again, because it may have been saved.
 - A POST needs `Content-Type: application/json` (else 415) and, if it has an `Origin`, one equal
-  to its `Host` (else 403). The `Host` must be `localhost` or `127.0.0.1` (else 400, as text).
+  to its `Host` (else 403). Its body can have up to 1,000,000 bytes (else 413).
+- The `Host` must be `localhost` or `127.0.0.1` (else 400, as text).
   A development proxy must therefore keep the browser's `Host` (Vite: `changeOrigin: false`).
 
 ## Runs
@@ -35,7 +36,9 @@ The examples are real responses. `…` marks what was cut. The web build is serv
 `status`: `PENDING`, `RUNNING`, `WAITING_APPROVAL`, `WAITING_OPERATION`, `NEEDS_HUMAN`, and the
 final ones `COMPLETED`, `FAILED`, `NONDETERMINISTIC`.
 
-`GET /api/runs/{run_id}`: the same object plus `events`. 404 if there is no such run.
+`GET /api/runs/{run_id}`: the same object plus `events`. 404 if there is no such run. An id may
+contain `/`, but use `encodeURIComponent` anyway, for `?` and `#`. The detail of a run whose id
+ends in `/state` or `/stream` cannot be opened, as it reads as one of the routes below.
 
 ```json
 {"run_id": "8128…", "status": "RUNNING", "…": "…", "events": [
@@ -88,6 +91,7 @@ a model call that fell back:
 - `source`: `call`, `lookup`, `operation` (another call had done it) or `human`.
 - `error` is the last one and stays after a recovery: `status` tells whether the call failed.
 - `ended_at` is null while a call is in progress. `attempts` is null for reads.
+  When a run resends what another run had sent and a human cleared, it says 1 until the outcome.
 - `tool: "model"` is a model call. `context_lost` is a local step of the demo agent, of 0 ms.
 
 `GET /api/runs/{run_id}/stream?after=0`: Server-Sent Events with `seq > after`, as they happen.
@@ -157,7 +161,8 @@ The latency is injected and must be shown as such. Settings are in seconds.
 {"token": "9200…", "…": "…", "agents": {"direct": {
   "order": {"po_id": "PO-cfdcc1712101-direct", "sku": "WIDGET"}, "run_id": null, "status": "completed",
   "outcome": {"claimed_success": true, "needs_human": false, "restarts": 1,
-              "started_at": 1798244971.695174, "ended_at": 1798244982.713145},
+              "started_at": 1798244971.695174, "ended_at": 1798244982.713145,
+              "nondeterministic": false, "exit_codes": [-9, 0]},
   "log": [
    {"method": "POST", "path": "/opaque/payments", "started_at": 1798244975.048149,
     "duration_ms": 604.1, "status": null, "fault": "kill_after", "pid": 90341, "signalled": true},
@@ -172,7 +177,11 @@ The latency is injected and must be shown as such. Settings are in seconds.
 ```
 
 - Agent `status`: `running`, `needs_human`, `completed`, `failed`. `outcome` is what the agent
-  claims, null while it runs. The `ledger` is the truth.
+  claims, null while it runs. The `ledger` is the truth. If a worker dies too late to tell that
+  its run waits for a human, `status` and `needs_human` still say so, from the journal.
+- `exit_codes` has one per worker, in order: 0 done, 1 failed, 10 needs a human, 11
+  nondeterministic, 75 try later (not a restart), and negative for a signal (-9 is SIGKILL).
+  `nondeterministic` means that the replay did not match the journal: a defect, shown as `failed`.
 - `log`: `duration_ms` is null while a request is in progress. `status` is null if the client got
   no answer. `fault` is the injected one. A new `pid` means that the worker was restarted.
 - After a decision, the controller continues the BLACKBOX run by itself: `needs_human` becomes

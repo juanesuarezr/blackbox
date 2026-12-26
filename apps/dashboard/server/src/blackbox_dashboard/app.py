@@ -45,6 +45,7 @@ DSN = "postgresql://blackbox:blackbox@127.0.0.1:54329/blackbox"
 
 LOCAL_HOSTS = ["127.0.0.1", "localhost"]
 POLL = 0.2
+MAX_BODY = 1_000_000  # bytes
 HEARTBEAT = 15  # seconds of silence in a stream
 
 log = logging.getLogger("uvicorn.error")  # the one that uvicorn shows
@@ -76,8 +77,27 @@ class Json(JSONResponse):
         return _dump(content).encode()
 
 
+async def _read_body(receive: Callable) -> Callable | None:
+    """A `receive` that replays the whole body, or None if it is too large.
+
+    It counts what arrives, as a chunked body does not announce its size.
+    """
+    messages, size = [], 0
+    while not messages or messages[-1].get("more_body"):
+        message = await receive()
+        size += len(message.get("body", b""))
+        if size > MAX_BODY:
+            return None
+        messages.append(message)
+
+    async def replay() -> dict:
+        return messages.pop(0) if messages else await receive()
+
+    return replay
+
+
 class _Guard:
-    """Refuses writes from other origins, and pages that show this one inside a frame."""
+    """Refuses large bodies, writes from other origins, and to be shown inside a frame."""
 
     def __init__(self, app):
         self.app = app
@@ -95,6 +115,10 @@ class _Guard:
             elif media_type != "application/json":
                 refusal = Json({"detail": "the content type must be application/json"}, 415)
             if refusal is not None:
+                return await refusal(scope, receive, send)
+            receive = await _read_body(receive)
+            if receive is None:
+                refusal = Json({"detail": f"the body is over {MAX_BODY} bytes"}, 413)
                 return await refusal(scope, receive, send)
 
         async def send_unframed(message) -> None:
@@ -138,6 +162,7 @@ def create_app(
             if not failing:  # once, as open streams try again all the time
                 log.error("the database is unavailable: %s", error)
             failing = True
+            migrated = False  # the schema may be what is missing
             raise HTTPException(503, "the database is unavailable") from None
         except KeyError:
             raise HTTPException(404, "not found") from None
@@ -156,17 +181,15 @@ def create_app(
     def list_runs(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> Response:
         return Json(use(store.list_runs, limit))
 
-    @app.get("/api/runs/{run_id}")
-    def get_run(run_id: str) -> Response:
-        run = use(store.get_run, run_id)
-        return Json(vars(run) | {"events": use(store.events, run_id)})
+    # A run id may contain slashes, so /state and /stream come first. shortcut: the detail of a
+    # run whose id ends in /state or /stream is out of reach; use a query parameter if one appears.
 
-    @app.get("/api/runs/{run_id}/state")
+    @app.get("/api/runs/{run_id:path}/state")
     def get_state(run_id: str, seq: Annotated[int | None, Query(ge=0)] = None) -> Response:
         use(store.get_run, run_id)
         return Json(reconstruct(use(store.events, run_id), seq))
 
-    @app.get("/api/runs/{run_id}/stream")
+    @app.get("/api/runs/{run_id:path}/stream")
     def stream(
         run_id: str,
         after: Annotated[int, Query(ge=0)] = 0,
@@ -180,6 +203,11 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache"},
         )
+
+    @app.get("/api/runs/{run_id:path}")
+    def get_run(run_id: str) -> Response:
+        run = use(store.get_run, run_id)
+        return Json(vars(run) | {"events": use(store.events, run_id)})
 
     async def follow(run_id: str, seq: int) -> AsyncIterator[str]:
         """Starlette cancels this when the client leaves."""

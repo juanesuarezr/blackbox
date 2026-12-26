@@ -5,9 +5,11 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
+import psycopg
 import pytest
 from blackbox_dashboard import app as app_module
 from blackbox_dashboard.app import create_app
@@ -96,7 +98,38 @@ def test_benchmark_and_web_are_served_if_present(api, dsn, schema, tmp_path):
         assert api.get("/api/runs").json() == []
 
 
+def test_a_run_id_may_contain_slashes(api, store):
+    store.finish(begin(store, "team/a b?/1"), RunStatus.COMPLETED)
+    path = "/api/runs/team/a%20b%3F/1"
+    for path in (path, path.replace("/1", "%2F1")):
+        assert api.get(path).json()["run_id"] == "team/a b?/1"
+        assert api.get(f"{path}/state?seq=2").json()["status"] == "RUNNING"
+        assert read_stream(api, f"{path}/stream?after=1")[0] == [2, 3]
+
+
+def test_a_dropped_schema_is_created_again(api, dsn, schema):
+    assert api.get("/api/runs").json() == []
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f"DROP SCHEMA {schema} CASCADE")
+    assert api.get("/api/runs").status_code == 503
+    assert api.get("/api/runs").json() == []
+
+
 # Security
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_large_bodies_are_refused(api, store, chunked):
+    def body(size):
+        text = json.dumps(HAPPENED | {"result": "x" * size}).encode()
+        return iter([text[:100], text[100:]]) if chunked else text
+
+    path, headers = f"/api/approvals/{ask(store)}", {"Content-Type": "application/json"}
+    for size in (1_000_000, 8_000_000):
+        response = api.post(path, content=body(size), headers=headers)
+        assert response.status_code == 413 and response.json()["detail"]
+    assert store.list_approvals()[0].approved is None
+    assert api.post(path, content=body(990_000), headers=headers).status_code == 204
 
 
 def test_requests_from_elsewhere_are_refused(api, store):
@@ -302,6 +335,7 @@ def test_demo_waits_for_a_human_and_finishes(demo, fault):
                        and demo.ended(token), 30)["blackbox"]  # fmt: skip
     assert final["status"] == "completed" and final["outcome"]["claimed_success"]
     assert final["outcome"]["started_at"] == blackbox["outcome"]["started_at"]
+    assert final["outcome"]["exit_codes"] == [*blackbox["outcome"]["exit_codes"], 0]
     assert counts(final["ledger"]) == [1, 1, 1]
     assert final["ledger"]["payments"] == [payment]
 
@@ -346,6 +380,85 @@ def test_demo_kill_by_hand(demo, mode):
     assert counts(agents["blackbox"]["ledger"]) == [1, 1, 1]
     assert len(agents["direct"]["ledger"]["payments"]) == 2  # the proxy delivered the first one
     assert demo.api.post("/api/demo/kill", json={}).json() == {"killed": []}
+
+
+def test_a_worker_killed_after_asking_a_human_can_still_go_on(demo, monkeypatch):
+    """Its last restart or the deadline is spent, so all the supervisor knows is that it died."""
+    supervise = controller_module.supervise
+
+    def killed_too_late(*args, **options):
+        return replace(supervise(*args, **options), needs_human=False)
+
+    monkeypatch.setattr(controller_module, "supervise", killed_too_late)
+    token = demo.start("opaque", "kill")
+    paused = wait_until(lambda: demo.ended(token), 60)["blackbox"]
+    assert paused["status"] == "needs_human" and paused["outcome"]["needs_human"]
+    approval = demo.api.get("/api/approvals").json()[0]
+    decision = HAPPENED | {"result": paused["ledger"]["payments"][0]}
+    assert demo.api.post(f"/api/approvals/{approval['id']}", json=decision).status_code == 204
+    wait_until(lambda: demo.show(token)["blackbox"]["status"] == "completed", 30)
+    assert counts(demo.show(token)["blackbox"]["ledger"]) == [1, 1, 1]
+
+
+def test_a_paused_run_whose_database_is_wiped_does_not_start_over(demo, dsn, schema):
+    token = demo.start("opaque", "kill")
+    paused = wait_until(lambda: demo.ended(token), 60)["blackbox"]
+    workers = len(demo.pids)
+    with psycopg.connect(dsn) as conn:
+        conn.execute(f"DROP SCHEMA {schema} CASCADE")
+    wait_until(lambda: demo.api.get("/api/runs").status_code == 200)  # the API creates it again
+    wait_until(lambda: demo.show(token)["blackbox"]["status"] == "failed")
+    assert demo.show(token)["blackbox"]["ledger"] == paused["ledger"]
+    assert len(demo.pids) == workers
+
+
+def test_a_run_cut_by_the_deadline_goes_on(demo, monkeypatch):
+    monkeypatch.setattr(controller_module, "DEADLINE", 5)  # an order takes about 7
+    agents = wait_until(lambda t=demo.start("idempotent"): demo.ended(t), 60)
+    assert agents["direct"]["status"] == "failed"
+    assert agents["blackbox"]["status"] == "completed"
+    assert agents["blackbox"]["outcome"]["restarts"] >= 1
+    assert counts(agents["blackbox"]["ledger"]) == [1, 1, 1]
+
+
+@pytest.mark.parametrize("status, supervised", [
+    (RunStatus.RUNNING, 1 + controller_module.EXTRA_ROUNDS),
+    (RunStatus.FAILED, 1),
+    (RunStatus.NONDETERMINISTIC, 1),
+    (None, 1),
+])  # fmt: skip
+def test_a_hopeless_run_ends_as_failed(dsn, schema, store, monkeypatch, status, supervised):
+    calls = []
+
+    def supervise(variant, mode, order, token, *args, **options):
+        calls.append(variant)
+        if variant == "blackbox" and status and calls.count("blackbox") == 1:
+            lease = begin(store, token)
+            if status != RunStatus.RUNNING:
+                store.finish(lease, status)
+        return controller_module.Outcome(
+            claimed_success=False,
+            needs_human=False,
+            restarts=5,
+            started_at=1.0,
+            ended_at=2.0,
+            nondeterministic=status == RunStatus.NONDETERMINISTIC,
+            exit_codes=[1],
+        )
+
+    monkeypatch.setattr(controller_module, "supervise", supervise)
+    with serve(dsn, schema, demo=create_router(dsn, schema)) as api:
+        token = api.post("/api/demo/start", json={"mode": "opaque"}).json()["token"]
+
+        def blackbox():
+            return api.get(f"/api/demo/{token}").json()["agents"]["blackbox"]
+
+        wait_until(lambda: blackbox()["status"] == "failed")
+        assert calls.count("blackbox") == supervised
+        outcome = blackbox()["outcome"]
+        assert outcome["restarts"] == 6 * supervised - 1
+        assert outcome["exit_codes"] == [1] * supervised
+        assert outcome["nondeterministic"] == (status == RunStatus.NONDETERMINISTIC)
 
 
 def test_demo_model_down(demo):

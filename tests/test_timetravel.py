@@ -197,6 +197,17 @@ def test_takeover_of_a_finished_run(ex):
     assert check(ex.store, "first")[-1].calls[0].status == OpStatus.STARTED
 
 
+def test_attempts_are_our_own_until_the_outcome_when_another_run_was_cleared(ex):
+    provider = Provider(TIMEOUT)
+    with pytest.raises(RunPaused):
+        ex.run("first").call(provider.tool(), PO, 0)
+    ex.decide(False)
+    ex.run("second").call(provider.tool(), PO, 0)
+    states = check(ex.store, "second")
+    # The documented limit: call_started does not tell that another run had sent it before.
+    assert [state.calls[0].attempts for state in states if state.calls] == [1, 2]
+
+
 def test_cleared_then_denied(ex):
     provider, first = Provider(SystemExit()), ex.run()
     args = PO | {"amount": 501}

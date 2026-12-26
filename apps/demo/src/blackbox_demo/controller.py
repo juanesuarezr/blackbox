@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict
 
 from blackbox import RunStatus, StoreUnavailable
 from blackbox_dashboard.app import Json, main
-from blackbox_engine.store import FINAL, Store
+from blackbox_engine.store import Store
 from blackbox_faults.plan import FOREVER, Fault
 
 from .runtimes import Mode
@@ -36,6 +36,7 @@ LATENCY_MS = 600  # injected before every request, to make it visible
 # Settings asks. A payment held by the proxy when its worker is killed arrives well before.
 SETTINGS = {"client_timeout": 2.0, "settles_within": 4.0, "lease_ttl": 2.0}
 DEADLINE = 90  # seconds; every kill by hand adds a whole run of the direct agent
+EXTRA_ROUNDS = 3  # supervisions of a run that can go on, without a human in between
 POLL = 0.3
 
 FAULTS = {
@@ -44,6 +45,8 @@ FAULTS = {
     "model_down": Fault(match="models/primary", action="error_503", times=FOREVER),
 }
 Contender = Literal["direct", "blackbox"]
+PAUSED = (RunStatus.NEEDS_HUMAN, RunStatus.WAITING_APPROVAL)
+ENDED = (None, RunStatus.FAILED, RunStatus.NONDETERMINISTIC)  # None: there is no such run
 
 log = logging.getLogger(__name__)
 
@@ -172,6 +175,7 @@ class Controller:
         """Supervise a lane, again after each human decision, until it ends."""
         settings = replace(self._env.settings, **SETTINGS)
         previous = None
+        rounds = 0
         try:
             while True:
                 outcome = supervise(
@@ -183,18 +187,28 @@ class Controller:
                     deadline_s=DEADLINE,
                     on_worker=lambda worker: self._register(lane, worker),
                 )
+                # Its last worker may have died after changing the run, so the journal decides.
+                run = None
+                if lane.variant == "blackbox" and not outcome.claimed_success:
+                    run = self._run_status(lane)
+                    if run in PAUSED:
+                        outcome = replace(outcome, needs_human=True)
                 if previous is not None:
-                    restarts = previous.restarts + outcome.restarts
-                    outcome = replace(outcome, restarts=restarts, started_at=previous.started_at)
+                    outcome = _join(previous, outcome)
                 previous = outcome
+                if run in PAUSED:
+                    with self._lock:
+                        lane.status, lane.outcome = "needs_human", outcome
+                    if self._wait_for_decision(lane):
+                        rounds = 0
+                        continue
+                elif run not in ENDED and rounds < EXTRA_ROUNDS:
+                    rounds += 1
+                    continue
                 with self._lock:
+                    lane.status = "completed" if outcome.claimed_success else "failed"
                     lane.outcome = outcome
-                    if not outcome.needs_human:
-                        lane.status = "completed" if outcome.claimed_success else "failed"
-                        return
-                    lane.status = "needs_human"
-                if not self._wait_for_decision(lane):
-                    return
+                return
         except _Closing:
             pass
         except Exception:
@@ -210,24 +224,43 @@ class Controller:
                 raise _Closing
             lane.worker = worker
 
+    def _run_status(self, lane: Lane) -> RunStatus | None:
+        """None if the run was never created, or this is closing. Waits for Postgres."""
+        while True:
+            try:
+                return self._store.get_run(lane.token).status
+            except KeyError:
+                return None
+            except StoreUnavailable:
+                if self._closing.wait(POLL):
+                    return None
+
     def _wait_for_decision(self, lane: Lane) -> bool:
-        """Whether the run can go on, in which case the lane is running again.
+        """True once the run can go on, with the lane running again. False if it never will.
 
         shortcut: each undecided demo keeps this thread polling, fine for one person's demo.
         """
         while not self._closing.wait(POLL):
-            try:
-                status = self._store.get_run(lane.token).status
-            except StoreUnavailable:
-                continue
-            if status in FINAL:  # NONDETERMINISTIC also asks for a human, but is the end
+            status = self._run_status(lane)
+            if status is None:  # its database was wiped: a new run would pay again
                 return False
-            if status == RunStatus.PENDING:
+            if status not in PAUSED:
                 with self._lock:
                     if not self._running():
                         lane.status, lane.outcome = "running", None
                         return True
         return False
+
+
+def _join(first: Outcome, then: Outcome) -> Outcome:
+    """One outcome of two supervisions. Going on after a human decided is not a restart."""
+    restarts = first.restarts + then.restarts + (not first.needs_human)
+    return replace(
+        then,
+        restarts=restarts,
+        started_at=first.started_at,
+        exit_codes=first.exit_codes + then.exit_codes,
+    )
 
 
 def create_router(dsn: str, schema: str = "blackbox") -> APIRouter:

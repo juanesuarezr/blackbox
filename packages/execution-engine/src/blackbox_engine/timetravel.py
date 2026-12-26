@@ -22,7 +22,9 @@ class CallState:
     call with the same key, or a human. `error` is the last one, kept after a recovery.
 
     `attempts` counts sends of a write, or answers asked to a model. It is None for a read or a
-    step, whose retries are not journaled. A read or step without a policy leaves one single
+    step, whose retries are not journaled. The sends of another run whose operation this one took
+    are included once an event tells them: a resend after a human cleared that operation counts
+    as 1 until it has an outcome. A read or step without a policy leaves one single
     event, so it starts and ends at the same time.
 
     Tokens add up every answer of the call, and are None if no provider reported them.
