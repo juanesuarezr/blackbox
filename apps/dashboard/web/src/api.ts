@@ -1,6 +1,7 @@
 /** The API of docs/api.md, and hooks that keep its answers fresh and recover by themselves. */
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { parseExact } from './exact'
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 export type Fields = { [key: string]: Json }
@@ -103,7 +104,7 @@ export interface Agent {
   order: { po_id: string; sku: string }
   run_id: string | null
   status: 'running' | 'needs_human' | 'completed' | 'failed'
-  outcome: { claimed_success: boolean; needs_human: boolean; restarts: number; ended_at: number } | null
+  outcome: { claimed_success: boolean; needs_human: boolean; restarts: number; ended_at: number; nondeterministic?: boolean; exit_codes?: number[] } | null
   log: LogEntry[]
   ledger: { payments: Payment[]; erp: Json[]; emails: Json[] }
 }
@@ -165,7 +166,7 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   }
   let answer: any
   try {
-    answer = text ? JSON.parse(text) : null
+    answer = text ? parseExact(text) : null
   } catch {
     answer = null
   }
@@ -244,7 +245,7 @@ export function useRun(id: string | null) {
     const follow = (after: number) => {
       const stream = (source = new EventSource(`${path}/stream?after=${after}`))
       stream.onmessage = ({ data }) => {
-        const event: Event = JSON.parse(data)
+        const event: Event = parseExact(data)
         setState((old) =>
           event.seq > (old.events.at(-1)?.seq ?? 0) ? { ...old, events: [...old.events, event] } : old,
         )

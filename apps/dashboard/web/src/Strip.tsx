@@ -75,7 +75,10 @@ export function Strip({ variant, lane, channels, line, width, label, now, cursor
   }
   const marks = [
     ...(lane?.kills ?? []).map((at) => ({ at, text: 'SIGKILL', tone: 'bad' })),
-    ...calls.filter((c) => c.entry.fault === 'drop_response').map((c) => ({ at: paidBy({ start: c.start, end: c.end ?? now })?.at ?? c.end ?? c.start, text: 'ANSWER DROPPED', tone: 'bad' })),
+    ...calls.flatMap((c) => {
+      const at = c.entry.fault === 'drop_response' ? (paidBy({ start: c.start, end: c.end ?? now })?.at ?? c.end) : null
+      return at === null ? [] : [{ at, text: 'ANSWER DROPPED', tone: 'bad' }]
+    }),
     ...(lane?.gaps ?? []).filter((g) => g.kind === 'human').map((g) => ({ at: g.start, text: 'STOPS FOR A PERSON', tone: 'warn' })),
   ].sort((a, b) => a.at - b.at)
   for (const m of marks) flag(m.at, m.text, m.tone)

@@ -242,6 +242,8 @@ The dashboard reads this schema. The numbers of this example are invented, to sh
   `duration_ms`: the whole run. Null without valid runs. `db_writes_p50`: null if not measured.
 - `publishable: false` marks a quick run, and the page says so.
 
-The page compares each rate of BLACKBOX with the best rival of the same cell. A worse rate, by
-any amount, is a loss, and overlapping intervals are pointed out. Only the same rate is a tie. Duplicates,
-false successes and nondeterministic runs of BLACKBOX are listed with the losses even in a tie.
+The page compares each rate of BLACKBOX with the best rival of the same cell. It is worse or better
+only if the intervals do not overlap; otherwise there is no clear difference, and only the same rate
+is a tie. Every rate worse than the best rival is still listed as a loss, and so are all duplicates, false
+successes and nondeterministic runs of BLACKBOX, whatever the rivals did. The `duration_ms` and
+`db_writes_p50` of `control` are compared too, as overhead. Cells that cannot be compared are named.

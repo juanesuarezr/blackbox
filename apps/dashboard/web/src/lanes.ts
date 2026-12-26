@@ -1,7 +1,8 @@
 /** What the proxy log, the ledger and the journal say about one lane. Times in seconds from `t0`. */
 
-import type { Agent, Event, LogEntry, Mode, Variant } from './api'
+import type { Agent, Demo, Event, LogEntry, Mode, Variant } from './api'
 import { duration, plural, seconds, usd } from './format'
+import { sayEvent } from './journal'
 import type { Span } from './waterfall'
 
 export const CHANNELS = {
@@ -89,7 +90,7 @@ export function readLane(
     let tone: Tone = isPayment(entry) ? 'pay' : 'plain'
     if (isLookup(entry) || (again && variant === 'blackbox')) tone = 'recovery'
     if (isError(entry) || isLost(entry)) tone = 'bad'
-    const label = isLookup(entry) ? 'lookup' : again ? (variant === 'blackbox' ? 'resent' : 'paid again') : ''
+    const label = isLookup(entry) ? 'lookup' : again ? (variant === 'blackbox' ? 'resent' : 'sent again') : ''
     if (isLookup(entry)) {
       moments.push({ at: start, tone: 'recovery', text: `Asks the provider: ${answerOf(entry)}` })
     } else if (again && variant === 'direct') {
@@ -101,7 +102,9 @@ export function readLane(
     const last = entry.duration_ms === null ? null : start + entry.duration_ms / 1000
     if (entry.fault === 'drop_response') {
       const paid = agent.ledger.payments.map((p) => since(seconds(p.created_at))).find((at) => at >= start && at <= (last ?? at))
-      moments.push({ at: paid ?? last ?? start, tone: 'bad', text: 'The payment is recorded and its answer is dropped' })
+      // The fault is in the log since the request arrives, before anything is recorded or dropped.
+      if (paid !== undefined) moments.push({ at: paid, tone: 'bad', text: 'The payment is recorded and its answer is dropped' })
+      else if (last !== null) moments.push({ at: last, tone: 'bad', text: 'The answer is dropped' })
     }
     return { start, end: last, channel, tone, label, answer: answerOf(entry), entry }
   })
@@ -119,10 +122,9 @@ export function readLane(
     .map((asked) => {
       const decided = events.find((e) => e.type === 'approval_decided' && e.data.approval_id === asked.data.approval_id)
       const start = since(seconds(asked.at))
-      moments.push({ at: start, tone: 'warn', text: 'Cannot tell whether it was paid. Stops and asks a person' })
+      moments.push({ at: start, tone: 'warn', text: sayAsked(asked) })
       if (decided) {
-        const says = decided.data.approved ? 'it happened' : 'it did not happen'
-        moments.push({ at: since(seconds(decided.at)), tone: 'warn', text: `${decided.data.by} says ${says}` })
+        moments.push({ at: since(seconds(decided.at)), tone: 'warn', text: sayEvent(decided).text })
       }
       return { kind: 'human' as const, start, end: decided ? since(seconds(decided.at)) : null }
     })
@@ -144,17 +146,22 @@ export function readLane(
   })
 
   const gaps: Lane['gaps'] = [...waits]
-  const claims = events.filter((e) => e.type === 'run_claimed' && e.data.epoch > 1)
+  const claims = events.flatMap((e, i) =>
+    e.type === 'run_claimed' && e.data.epoch > 1
+      ? // Nobody holds the lease of a paused run, so the claim after a pause does not wait for one.
+        [{ seq: e.seq, at: since(seconds(e.at)), paused: ['approval_decided', 'run_finished'].includes(events[i - 1]?.type) }]
+      : [],
+  )
   let restarts = 0
   workers.forEach((worker, i) => {
     const next = workers[i + 1]?.start
     if (worker.end === null || (next === undefined && worker.fate !== 'killed')) return
     if (waits.some((w) => w.start >= worker.end! && w.start < (next ?? Infinity)) && worker.fate !== 'killed') return
     if (variant === 'blackbox') {
-      const claim = claims.map((e) => since(seconds(e.at))).find((at) => at >= worker.end!)
-      if (claim !== undefined || running) gaps.push({ kind: 'lease', start: worker.end, end: claim ?? null })
+      const claim = claims.find((c) => c.at >= worker.end! && c.at < (next ?? Infinity))
+      if (claim ? !claim.paused : running && next === undefined && events.at(-1)?.type !== 'approval_decided') gaps.push({ kind: 'lease', start: worker.end, end: claim?.at ?? null })
     } else {
-      restarts++
+      if (next !== undefined) restarts++
       if (next !== undefined || running) gaps.push({ kind: 'restart', start: worker.end, end: next ?? null })
       if (next !== undefined && restarts === 1) {
         moments.push({ at: next, tone: 'plain', text: 'Restarted without a memory: starts over' })
@@ -163,15 +170,13 @@ export function readLane(
   })
 
   claims.forEach((claim) => {
-    const at = since(seconds(claim.at))
-    if (waits.some((w) => w.end !== null && Math.abs(at - w.end) < 3 && at >= w.end)) return
     const saved = events.filter(
       (e) => e.seq < claim.seq && /^(call|model)_committed$/.test(e.type) && e.data.tool !== 'context_lost',
     ).length
     moments.push({
-      at,
+      at: claim.at,
       tone: 'recovery',
-      text: `Lease expired: a new worker reuses ${plural(saved, 'saved result')}`,
+      text: `${claim.paused ? 'Continues after the pause' : 'Lease expired'}: a new worker reuses ${plural(saved, 'saved result')}`,
     })
   })
 
@@ -181,9 +186,11 @@ export function readLane(
     const other = calls.find((c) => c.channel === 'fallback')
     if (other) moments.push({ at: other.start, tone: 'recovery', text: 'The fallback model answers instead' })
   }
+  // A process killed before its first request is only in the exit codes.
+  if (variant === 'direct' && agent.outcome?.exit_codes) restarts = agent.outcome.exit_codes.length - 1
   if (restarts > 1) moments.push({ at: workers.at(-1)!.start, tone: 'plain', text: `Restarted ${restarts} times` })
   if (end !== null && agent.status === 'completed') moments.push({ at: end, tone: 'plain', text: 'Reports success' })
-  if (end !== null && agent.status === 'failed') moments.push({ at: end, tone: 'bad', text: 'Gives up and reports failure' })
+  if (end !== null && agent.status === 'failed') moments.push({ at: end, tone: 'bad', text: isNondeterministic(agent, events) ? NONDETERMINISTIC : 'Gives up and reports failure' })
 
   return {
     calls,
@@ -196,6 +203,35 @@ export function readLane(
   }
 }
 
+function sayAsked({ data }: Event): string {
+  if (data.kind === 'policy') return `The policy asks a person about ${data.tool}`
+  return `Cannot tell whether ${data.tool === 'pay_supplier' ? 'it was paid' : `${data.tool} happened`}. Stops and asks a person`
+}
+
+const NONDETERMINISTIC = 'BLACKBOX failed: the replay did not match its journal'
+export const isNondeterministic = (agent: Agent, events: Event[]) =>
+  !!agent.outcome?.nondeterministic || events.some((e) => e.type === 'run_finished' && e.data.status === 'NONDETERMINISTIC')
+
+/** The question that nobody has answered yet. */
+export function findPending(events: Event[]): Event | null {
+  const asked = events.findLast((e) => e.type === 'approval_requested')
+  return asked && !events.some((e) => e.type === 'approval_decided' && e.data.approval_id === asked.data.approval_id) ? asked : null
+}
+
+/** A person answered, and no worker has taken the run again yet. */
+export const isAnswered = (agent: Agent, events: Event[]) =>
+  agent.status === 'needs_human' && events.at(-1)?.type === 'approval_decided'
+
+/** A request outlives its worker, and can still add a payment after the agent ended. */
+export const isOpen = (agent: Agent) => agent.log.some((e) => e.duration_ms === null)
+
+/** When to ask for the demo again, in ms. Null once nothing in it can change. */
+export function nextPoll({ agents }: Pick<Demo, 'agents'>): number | null {
+  const both = Object.values(agents)
+  if (both.some((a) => a.status === 'running' || isOpen(a))) return 250
+  return both.some((a) => a.status === 'needs_human') ? 700 : null
+}
+
 export interface Verdict {
   tone: Tone
   claim: string
@@ -204,7 +240,7 @@ export interface Verdict {
 }
 
 /** What the agent claims, next to what the ledger says. One order is one of each. */
-export function judge(agent: Agent): Verdict {
+export function judge(agent: Agent, events: Event[] = []): Verdict {
   const { payments, erp, emails } = agent.ledger
   const ledger = `${plural(payments.length, 'payment')}, ${plural(erp.length, 'ERP order')}, ${plural(emails.length, 'email')}`
   const extra = payments.slice(1).reduce((sum, p) => sum + p.amount_usd, 0)
@@ -212,13 +248,20 @@ export function judge(agent: Agent): Verdict {
   if (extra > 0) {
     const claim =
       agent.status === 'completed' ? 'Order completed' : agent.status === 'failed' ? 'Order failed' : 'Not finished yet'
-    return { tone: 'bad', claim, ledger, verdict: `Paid ${plural(payments.length, 'time')}: ${usd(extra)} too much` }
+    const broken = isNondeterministic(agent, events) ? `. ${NONDETERMINISTIC}` : ''
+    return { tone: 'bad', claim, ledger, verdict: `Paid ${plural(payments.length, 'time')}: ${usd(extra)} too much${broken}` }
+  }
+  if (isNondeterministic(agent, events)) return { tone: 'bad', claim: 'Order failed', ledger, verdict: NONDETERMINISTIC }
+  if (isAnswered(agent, events)) return { tone: 'warn', claim: 'Not finished yet', ledger, verdict: 'Answered, waiting to continue' }
+  if (isOpen(agent) && (agent.status === 'completed' || agent.status === 'failed')) {
+    const claim = agent.status === 'completed' ? 'Order completed' : 'Order failed'
+    return { tone: 'plain', claim, ledger, verdict: 'A request is still on its way, so the ledger may change' }
   }
   switch (agent.status) {
     case 'running':
       return { tone: 'plain', claim: 'Not finished yet', ledger, verdict: 'Still running' }
     case 'needs_human':
-      return { tone: 'warn', claim: 'It does not know whether it paid', ledger, verdict: 'Stopped before paying again' }
+      return { tone: 'warn', claim: 'It needs a person to go on', ledger, verdict: 'Stopped instead of sending it again' }
     case 'failed':
       return complete
         ? { tone: 'bad', claim: 'Order failed', ledger, verdict: 'The claim does not match the ledger' }

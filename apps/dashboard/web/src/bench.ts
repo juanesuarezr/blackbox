@@ -3,6 +3,7 @@
 import type { Mode } from './api'
 
 export const OWN = 'blackbox'
+export const MODES: Mode[] = ['idempotent', 'queryable', 'opaque']
 
 export const METRICS = {
   completed: { label: 'Completed', better: 'high', hint: 'Exactly one payment, one ERP order and one email.' },
@@ -58,9 +59,10 @@ export interface Summary {
 export interface Comparison {
   metric: Metric
   own: Cell
-  rival: Cell // the best one
-  result: 'worse' | 'tied' | 'better'
-  clear: boolean // the intervals do not overlap
+  rival: Cell | null // the best one, null if none has valid runs
+  gap: number // how much better the rate of BLACKBOX is, below 0 if it is worse
+  /** unclear: the rates differ but their intervals overlap. none: there is nothing to compare. */
+  result: 'worse' | 'unclear' | 'tied' | 'better' | 'none'
 }
 
 export const cellKey = (c: Pick<Cell, 'scenario' | 'subcase' | 'mode'>) => `${c.scenario}/${c.subcase ?? ''}/${c.mode}`
@@ -69,32 +71,81 @@ export const rate = (cell: Cell, metric: Metric) => cell[metric].k / cell.n
 
 /** Every rate of BLACKBOX against the best rival of its cell. Only the same rate is a tie. */
 export function compare(cells: Cell[]): Comparison[] {
-  const measured = cells.filter((c) => c.n > 0)
-  return measured
+  return cells
     .filter((c) => c.variant === OWN)
     .flatMap((own) => {
-      const rivals = measured.filter((c) => c.variant !== OWN && cellKey(c) === cellKey(own))
-      if (!rivals.length) return []
+      const rivals = cells.filter((c) => c.n > 0 && c.variant !== OWN && cellKey(c) === cellKey(own))
       return (Object.keys(METRICS) as Metric[]).map((metric): Comparison => {
+        if (!rivals.length || own.n === 0) return { metric, own, rival: rivals[0] ?? null, gap: 0, result: 'none' }
         const sign = METRICS[metric].better === 'high' ? 1 : -1
         const rival = rivals.reduce((a, b) => (sign * (rate(b, metric) - rate(a, metric)) > 0 ? b : a))
-        const lead = sign * (rate(own, metric) - rate(rival, metric))
+        const gap = sign * (rate(own, metric) - rate(rival, metric))
         const [a, b] = [own[metric], rival[metric]]
-        return {
-          metric,
-          own,
-          rival,
-          result: lead > 0 ? 'better' : lead < 0 ? 'worse' : 'tied',
-          clear: a.low > b.high || b.low > a.high,
-        }
+        const clear = a.low > b.high || b.low > a.high
+        return { metric, own, rival, gap, result: gap === 0 ? 'tied' : !clear ? 'unclear' : gap > 0 ? 'better' : 'worse' }
       })
     })
 }
 
-/** What BLACKBOX has to answer for, largest first: worse than a rival, or a harm that nobody avoided. */
+const HARMS: Metric[] = ['duplicates', 'false_success', 'nondeterministic']
+
+/** What BLACKBOX has to answer for: every rate below the best rival, and every harm it did, whoever did more. */
 export function findLosses(comparisons: Comparison[]): Comparison[] {
-  const harm = (c: Comparison) =>
-    c.result !== 'better' && c.own[c.metric].k > 0 && ['duplicates', 'false_success', 'nondeterministic'].includes(c.metric)
-  const gap = (c: Comparison) => Math.abs(rate(c.own, c.metric) - rate(c.rival, c.metric))
-  return comparisons.filter((c) => c.result === 'worse' || harm(c)).sort((a, b) => gap(b) - gap(a))
+  return comparisons
+    .filter((c) => c.gap < 0 || (HARMS.includes(c.metric) && c.own[c.metric].k > 0))
+    .sort((a, b) => a.gap - b.gap)
+}
+
+/** Scenarios with a provider, without subcases, and why some have no comparison. */
+export function findCoverage(cells: Cell[]) {
+  const scenarios = [...new Set(cells.map((c) => c.scenario))]
+  const missing = scenarios.flatMap((scenario) =>
+    MODES.flatMap((mode) => {
+      const mine = cells.filter((c) => c.subcase === null && c.scenario === scenario && c.mode === mode)
+      const own = mine.find((c) => c.variant === OWN)
+      const why = !mine.length
+        ? 'not in the results'
+        : !own
+          ? 'BLACKBOX is not in the results'
+          : own.n === 0
+            ? `BLACKBOX has no valid runs, ${own.harness_errors} failed because of the benchmark`
+            : mine.some((c) => c.variant !== OWN && c.n > 0)
+              ? null
+              : 'no rival has valid runs'
+      return why ? [{ scenario, mode, why }] : []
+    }),
+  )
+  return { total: scenarios.length * MODES.length, missing }
+}
+
+const COSTS = {
+  p50: { label: 'Whole run, median', unit: 'ms', of: (c: Cell) => c.duration_ms?.p50 },
+  p95: { label: 'Whole run, 95th percentile', unit: 'ms', of: (c: Cell) => c.duration_ms?.p95 },
+  writes: { label: 'Database writes, median', unit: 'writes', of: (c: Cell) => c.db_writes_p50 },
+} as const
+
+export interface Overhead {
+  mode: Mode
+  label: string
+  unit: 'ms' | 'writes'
+  own: number | null
+  rival: { variant: string; value: number } | null // the lowest one
+}
+
+/** What BLACKBOX costs without faults, against the cheapest rival. Null where it was not measured. */
+export function findOverhead(cells: Cell[]): Overhead[] {
+  const control = cells.filter((c) => c.scenario === 'control' && c.subcase === null)
+  return MODES.flatMap((mode) =>
+    Object.values(COSTS).map(({ label, unit, of }) => {
+      const mine = control.filter((c) => c.mode === mode).map((c) => ({ variant: c.variant, value: of(c) ?? null }))
+      const rivals = mine.filter((c): c is { variant: string; value: number } => c.variant !== OWN && c.value !== null)
+      return {
+        mode,
+        label,
+        unit,
+        own: mine.find((c) => c.variant === OWN)?.value ?? null,
+        rival: rivals.length ? rivals.reduce((a, b) => (b.value < a.value ? b : a)) : null,
+      }
+    }),
+  )
 }

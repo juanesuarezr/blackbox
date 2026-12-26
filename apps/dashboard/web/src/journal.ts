@@ -1,7 +1,8 @@
 /** What the events of a run mean, in words and as pieces of a bar. */
 
-import type { Call, Event } from './api'
-import { plural, seconds } from './format'
+import { isConflict } from './answers'
+import type { Approval, Call, Event } from './api'
+import { plural, seconds, usd } from './format'
 import type { Tone } from './lanes'
 
 const STATUS_AFTER: Record<string, string> = {
@@ -23,7 +24,7 @@ export function pieces(call: Call, events: Event[]): Piece[] {
     if (event.position !== call.position) continue
     let status = STATUS_AFTER[event.type]
     if (event.type === 'approval_requested') status = event.data.kind === 'unknown' ? 'NEEDS_HUMAN' : 'WAITING_APPROVAL'
-    if (event.type === 'approval_decided' && call.ended_at !== event.at) status = 'CLEARED'
+    if (event.type === 'approval_decided' && call.ended_at !== event.at) status = event.data.business_key ? 'CLEARED' : 'PENDING'
     if (!status) continue
     const at = seconds(event.at)
     out.at(-1)!.end = at
@@ -42,6 +43,7 @@ export function sayEvent({ type, data }: Event): { text: string; tone: Tone } {
         ? { text: `Worker ${data.epoch} takes the run over (${data.owner})`, tone: 'recovery' }
         : plain(`Worker 1 takes the run (${data.owner})`)
     case 'run_finished':
+      if (data.status === 'WAITING_OPERATION') return { text: 'The run pauses: another run holds the key of this call', tone: 'warn' }
       return {
         text: data.error ? `${data.status}: ${data.error}` : `The run ends as ${data.status}`,
         tone: data.status === 'COMPLETED' ? 'ok' : data.error ? 'bad' : 'plain',
@@ -52,7 +54,7 @@ export function sayEvent({ type, data }: Event): { text: string; tone: Tone } {
         tone: data.decision === 'allow' ? 'plain' : 'warn',
       }
     case 'call_started':
-      return plain('Intention saved, then sent')
+      return plain('Intention saved')
     case 'call_unknown':
       return { text: `Outcome unknown: ${data.error}`, tone: 'warn' }
     case 'call_committed':
@@ -72,15 +74,43 @@ export function sayEvent({ type, data }: Event): { text: string; tone: Tone } {
     case 'model_committed':
       return plain(
         `${data.model} via ${data.provider}` +
-          (data.input_tokens === null ? '' : `, ${plural(data.input_tokens + data.output_tokens, 'token')}`),
+          (data.input_tokens === null ? ', tokens not reported' : `, ${plural(data.input_tokens + data.output_tokens, 'token')}`),
       )
     case 'approval_requested':
       return { text: `Stops for a person: ${data.reason}`, tone: 'warn' }
     case 'approval_decided': {
-      const answers = data.kind === 'unknown' ? ['it happened', 'it did not happen'] : ['approved', 'rejected']
+      const answers = isConflict(data as Approval)
+        ? ['use a result', 'let the call fail']
+        : data.kind === 'unknown'
+          ? ['it happened', 'it did not happen']
+          : ['approved', 'rejected']
       return { text: `${data.by}: ${answers[data.approved ? 0 : 1]}${data.note ? ` (${data.note})` : ''}`, tone: 'warn' }
     }
     default:
       return plain(type)
   }
+}
+
+/** Tokens that model providers reported, and how many answers came without them. */
+export function readUsage(events: Event[]): { tokens: number; unreported: number } {
+  const answers = events.filter(
+    // An HTTP error is no answer, so nobody expects tokens for it.
+    ({ type, data }) => type === 'model_committed' || (type === 'model_fallback' && !/^HTTP \d/.test(data.reason)),
+  )
+  const known = answers.filter((e) => e.data.input_tokens !== null)
+  return {
+    tokens: known.reduce((sum, e) => sum + e.data.input_tokens + e.data.output_tokens, 0),
+    unreported: answers.length - known.length,
+  }
+}
+
+export function sayTokens({ tokens, unreported }: ReturnType<typeof readUsage>): string {
+  if (!unreported) return tokens.toLocaleString('en-US')
+  return tokens ? `${tokens.toLocaleString('en-US')}, and ${plural(unreported, 'answer')} did not report them` : 'not reported'
+}
+
+/** The engine saves a cost of 0 both for an answer without tokens and for a provider without a price. */
+export function sayCost(cost: string, { tokens, unreported }: ReturnType<typeof readUsage>): string {
+  if (unreported) return Number(cost) ? `at least ${usd(cost)}` : 'unknown, tokens not reported'
+  return tokens && !Number(cost) ? '$0, at a price of $0' : usd(cost)
 }

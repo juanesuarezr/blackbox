@@ -1,10 +1,24 @@
 import { useState } from 'react'
-import { usePoll, type Mode } from './api'
-import { cellKey, compare, findLosses, METRICS, OWN, rate, type Cell, type Comparison, type Metric, type Summary } from './bench'
+import { usePoll } from './api'
+import {
+  cellKey,
+  compare,
+  findCoverage,
+  findLosses,
+  findOverhead,
+  METRICS,
+  MODES,
+  OWN,
+  rate,
+  type Cell,
+  type Comparison,
+  type Metric,
+  type Overhead,
+  type Summary,
+} from './bench'
 import { dateTime, duration, plural } from './format'
 import { Choice, Mark, Notice, Waiting } from './ui'
 
-const MODES: Mode[] = ['idempotent', 'queryable', 'opaque']
 const words = (name: string) => name.replaceAll('_', ' ')
 const nameOf = (c: Pick<Cell, 'scenario' | 'subcase'>) => words(c.scenario) + (c.subcase ? `, ${words(c.subcase)}` : '')
 const percent = (value: number) => `${(value * 100).toFixed(value === 0 || value === 1 ? 0 : 1)}%`
@@ -76,8 +90,8 @@ function Results({ summary }: { summary: Summary }) {
           </dl>
         </section>
       </div>
-      <Losses losses={findLosses(comparisons)} names={names} />
-      <Balance comparisons={comparisons.filter((c) => c.own.subcase === null)} />
+      <Losses losses={findLosses(comparisons)} overhead={findOverhead(cells)} names={names} />
+      <Balance comparisons={comparisons.filter((c) => c.own.subcase === null)} coverage={findCoverage(cells)} />
       <Rates cells={cells} comparisons={comparisons} variants={variants} names={names} />
       <Times cells={cells} names={names} />
       <section aria-labelledby="environment">
@@ -95,15 +109,22 @@ function Results({ summary }: { summary: Summary }) {
   )
 }
 
-function Losses({ losses, names }: { losses: Comparison[]; names: Names }) {
+function Losses({ losses, overhead, names }: { losses: Comparison[]; overhead: Overhead[]; names: Names }) {
+  const higher = overhead.filter((o) => o.own !== null && o.rival && o.own > o.rival.value)
+  const unknown = overhead.filter((o) => o.own === null || !o.rival)
+  const show = (value: number, unit: Overhead['unit']) => (unit === 'ms' ? duration(value / 1000) : value.toLocaleString('en-US'))
   return (
     <section aria-labelledby="losses">
       <h2 id="losses">Where BLACKBOX does worse</h2>
-      <p className="hint">Also every duplicate, false success or lost replay of BLACKBOX that a rival had too. Largest difference first.</p>
+      <h3>Rates</h3>
+      <p className="hint">
+        Every rate worse than the best rival, even if the difference is not clear, and every duplicate, false success or lost replay of
+        BLACKBOX, even if a rival had more. The worst first.
+      </p>
       {losses.length === 0 ? (
         <p>None in these results.</p>
       ) : (
-        <div className="scroll" tabIndex={0} role="group" aria-label="Where BLACKBOX does worse, table">
+        <div className="scroll" tabIndex={0} role="group" aria-label="Rates where BLACKBOX does worse, table">
           <table>
             <thead>
               <tr>
@@ -124,9 +145,7 @@ function Losses({ losses, names }: { losses: Comparison[]; names: Names }) {
                   <td>
                     <Interval cell={c.own} metric={c.metric} />
                   </td>
-                  <td>
-                    <Interval cell={c.rival} metric={c.metric} name={names[c.rival.variant]} />
-                  </td>
+                  <td>{c.rival ? <Interval cell={c.rival} metric={c.metric} name={names[c.rival.variant]} /> : 'no valid runs'}</td>
                   <td>
                     <Compared {...c} />
                   </td>
@@ -136,48 +155,114 @@ function Losses({ losses, names }: { losses: Comparison[]; names: Names }) {
           </table>
         </div>
       )}
+      <h3>Overhead without faults</h3>
+      <p className="hint">
+        Where BLACKBOX costs more than the cheapest rival in the control scenario. These have no interval, so a small difference may be
+        noise. Recovery times are not compared here:{' '}
+        <a href="#times" onClick={(e) => (e.preventDefault(), document.getElementById('times')?.scrollIntoView())}>
+          see every time
+        </a>
+        .
+      </p>
+      {higher.length > 0 && (
+        <div className="scroll" tabIndex={0} role="group" aria-label="Overhead without faults, table">
+          <table>
+            <thead>
+              <tr>
+                <th>Cost</th>
+                <th>Provider</th>
+                <th className="r">BLACKBOX</th>
+                <th className="r">Cheapest rival</th>
+                <th>Compared</th>
+              </tr>
+            </thead>
+            <tbody>
+              {higher.map(({ mode, label, unit, own, rival }) => (
+                <tr key={mode + label}>
+                  <td>{label}</td>
+                  <td>{mode}</td>
+                  <td className="r">{show(own!, unit)}</td>
+                  <td className="r">
+                    {show(rival!.value, unit)} <span className="faint">{names[rival!.variant]}</span>
+                  </td>
+                  <td>
+                    <Mark tone="bad">
+                      {show(own! - rival!.value, unit)} more
+                      {rival!.value > 0 && `, ${(own! / rival!.value).toFixed(2)} times as much`}
+                    </Mark>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {unknown.length > 0 && (
+        <p>Not measured, so not compared: {unknown.map((o) => `${o.label.toLowerCase()} (${o.mode})`).join('; ')}.</p>
+      )}
+      {higher.length === 0 && unknown.length === 0 && <p>None in these results.</p>}
     </section>
   )
 }
 
-const Compared = ({ result, clear }: Comparison) => (
-  <Mark tone={result === 'worse' ? 'bad' : result === 'better' ? 'ok' : 'plain'} icon={result === 'tied' ? 'equal' : undefined}>
-    {result === 'tied' ? 'Tied' : `${result === 'worse' ? 'Worse' : 'Better'}${clear ? '' : ', intervals overlap'}`}
-  </Mark>
-)
+const RESULTS = {
+  worse: { label: 'Worse', tone: 'bad', icon: 'cross' },
+  unclear: { label: 'No clear difference', tone: 'plain', icon: 'similar' },
+  tied: { label: 'Tied', tone: 'plain', icon: 'equal' },
+  better: { label: 'Better', tone: 'ok', icon: 'check' },
+} as const
 
-function Balance({ comparisons }: { comparisons: Comparison[] }) {
-  const RESULTS = ['worse', 'tied', 'better'] as const
+const Compared = ({ result, gap }: Comparison) => {
+  if (result === 'none') return <Mark tone="plain">Nothing to compare</Mark>
+  const { label, tone, icon } = RESULTS[result]
+  const points = `${(Math.abs(gap) * 100).toFixed(1)} points ${gap < 0 ? 'worse' : 'better'}`
+  return (
+    <Mark tone={tone} icon={icon}>
+      {result === 'tied' ? label : result === 'unclear' ? `${label}: ${points}, intervals overlap` : `${label} by ${points.split(' ', 2).join(' ')}`}
+    </Mark>
+  )
+}
+
+function Balance({ comparisons, coverage: { total, missing } }: { comparisons: Comparison[]; coverage: ReturnType<typeof findCoverage> }) {
+  const columns = Object.entries(RESULTS) as [keyof typeof RESULTS, (typeof RESULTS)[keyof typeof RESULTS]][]
   return (
     <section aria-labelledby="balance">
-      <h2 id="balance">Worse, tied and better</h2>
+      <h2 id="balance">Summary of the rates</h2>
       <p className="hint">
-        BLACKBOX against the best rival, once per scenario and provider. A tie is the same rate. Subcases are not counted twice.
+        BLACKBOX against the best rival in {total - missing.length} of {total} cells, one per scenario and provider. Subcases are not
+        counted again. Worse and better only count intervals that do not overlap. A tie is the same rate.
       </p>
-      <table className="balance">
-        <thead>
-          <tr>
-            <th>Rate</th>
-            {RESULTS.map((r) => (
-              <th key={r} className="r">
-                {r[0].toUpperCase() + r.slice(1)}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {OPTIONS.map(({ value, label }) => (
-            <tr key={value}>
-              <td>{label}</td>
-              {RESULTS.map((r) => (
-                <td key={r} className="r">
-                  {comparisons.filter((c) => c.metric === value && c.result === r).length}
-                </td>
+      {missing.length > 0 && (
+        <Notice tone="warn" title={`${plural(missing.length, 'cell')} missing from this summary`}>
+          {missing.map((m) => `${words(m.scenario)}, ${m.mode}: ${m.why}`).join('. ')}.
+        </Notice>
+      )}
+      <div className="scroll" tabIndex={0} role="group" aria-label="Summary of the rates, table">
+        <table className="balance">
+          <thead>
+            <tr>
+              <th>Rate</th>
+              {columns.map(([key, { label }]) => (
+                <th key={key} className="r">
+                  {label}
+                </th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {OPTIONS.map(({ value, label }) => (
+              <tr key={value}>
+                <td>{label}</td>
+                {columns.map(([key]) => (
+                  <td key={key} className="r">
+                    {comparisons.filter((c) => c.metric === value && c.result === key).length}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </section>
   )
 }
@@ -260,7 +345,7 @@ function Interval({ cell, metric, name }: { cell: Cell; metric: Metric; name?: s
         </svg>
       )}
       <span>
-        {cell.n > 0 ? `${k}/${cell.n}` : 'no valid runs'}
+        {cell.n > 0 ? `${k}/${cell.n}` : k > 0 ? `${k}, no valid runs` : 'no valid runs'}
         {cell.n > 0 && (
           <span className="sr">
             , {percent(rate(cell, metric))}, 95% interval {percent(low)} to {percent(high)}

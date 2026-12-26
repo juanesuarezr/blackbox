@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, FINAL, request, usePoll, useRun, type Approval, type Call, type Event, type Json, type Run, type RunState } from './api'
+import { ASKS, isConflict, readQuestion } from './answers'
 import { Decision } from './Decision'
 import { clock, dateTime, duration, offset, plural, pretty, seconds, usd } from './format'
-import { pieces, sayEvent } from './journal'
+import { pieces, readUsage, sayCost, sayEvent, sayTokens } from './journal'
 import { Folds, Icon, Mark, Notice, Status, useMedia, useWidth, Waiting, type IconName } from './ui'
 import { findFolds, timeline, type Timeline } from './waterfall'
 
@@ -41,7 +42,7 @@ export function RunList() {
                 <a href={`#/runs/${encodeURIComponent(a.run_id)}`} className="code">
                   {a.tool} {a.business_key}
                 </a>
-                <span>{a.kind === 'unknown' ? 'Did it happen?' : 'Allow it?'}</span>
+                <span>{ASKS[isConflict(a) ? 'conflict' : a.kind]}</span>
                 <span className="faint">since {dateTime(a.created_at)}</span>
               </li>
             ))}
@@ -174,10 +175,10 @@ export function RunDetail({ id }: { id: string }) {
   const waiting = shown.waiting_for
   const asked = waiting?.approval_id && events.find((e) => e.type === 'approval_requested' && e.data.approval_id === waiting.approval_id)
   const decided = visible.findLast((e) => e.type === 'approval_decided')
-  const tokens = shown.calls.reduce((sum, c) => sum + (c.input_tokens ?? 0) + (c.output_tokens ?? 0), 0)
+  const usage = readUsage(visible)
 
   return (
-    <div className={past ? 'detail past' : 'detail'}>
+    <div className={past ? 'detail past' : 'detail'} tabIndex={-1}>
       <div className="title">
         <a href="#/runs" className="up">
           <Icon name="back" /> Runs
@@ -200,14 +201,16 @@ export function RunDetail({ id }: { id: string }) {
         <Fact name={past ? 'Elapsed then' : 'Elapsed'}>{duration(moment - t0)}</Fact>
         <Fact name="Workers so far">{shown.epoch}</Fact>
         <Fact name="Spend">{usd(shown.spend_usd)}</Fact>
-        <Fact name="Model cost">{usd(shown.model_cost_usd)}</Fact>
-        <Fact name="Tokens">{tokens.toLocaleString('en-US')}</Fact>
+        <Fact name="Model cost">{sayCost(shown.model_cost_usd, usage)}</Fact>
+        <Fact name="Tokens">{sayTokens(usage)}</Fact>
         {decided && <Fact name="Last human decision">{sayEvent(decided).text}</Fact>}
       </dl>
       {shown.error && <Notice tone="bad" title={shown.error} />}
       {waiting?.kind === 'operation' && (
-        <Notice tone="warn" title={`Waiting for another run that is doing the same ${waiting.tool ?? 'call'}`}>
-          It goes on with that result as soon as there is one.
+        <Notice tone="warn" title={`Paused: another run holds the key of this ${waiting.tool ?? 'call'}`}>
+          That run may be working, stopped or waiting for a person. When a worker takes this run again, it reuses the result if there is
+          one. If that call failed, was cleared by a person, or its run ended without knowing, this run resolves it. Otherwise it goes on
+          waiting.
         </Notice>
       )}
       {asked && past && (
@@ -218,14 +221,7 @@ export function RunDetail({ id }: { id: string }) {
       {asked && !past && (
         <Decision
           key={asked.data.approval_id}
-          question={{
-            id: asked.data.approval_id,
-            kind: asked.data.kind,
-            tool: asked.data.tool,
-            key: asked.data.business_key,
-            args: asked.data.args,
-            reason: asked.data.reason,
-          }}
+          question={readQuestion(asked, events)}
         />
       )}
       <div className={call || wide ? 'split' : ''}>
@@ -518,6 +514,7 @@ function CallPanel({ call, events, t0, overlay, past, selected, close }: PanelPr
     )
   }
   const mine = events.filter((e) => e.position === call.position)
+  const usage = readUsage(mine)
   const decided = mine.filter((e) => e.type === 'approval_decided')
   const row = (name: string, value: React.ReactNode) =>
     value !== null && value !== undefined && (
@@ -557,8 +554,8 @@ function CallPanel({ call, events, t0, overlay, past, selected, close }: PanelPr
           <dl>
             {row('Provider', call.provider)}
             {row('Model', <span className="code">{call.model}</span>)}
-            {row('Tokens', <span>{call.input_tokens === null ? 'not reported' : `${call.input_tokens} in, ${call.output_tokens} out`}</span>)}
-            {row('Cost', <span>{usd(call.cost_usd)}</span>)}
+            {row('Tokens', <span>{usage.unreported || call.input_tokens === null ? sayTokens(usage) : `${call.input_tokens} in, ${call.output_tokens} out`}</span>)}
+            {row('Cost', <span>{sayCost(call.cost_usd, usage)}</span>)}
           </dl>
         </>
       )}

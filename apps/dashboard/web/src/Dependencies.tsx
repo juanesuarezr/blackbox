@@ -86,7 +86,7 @@ export function Dependencies({ demo, mode }: { demo?: Demo; mode: Mode }) {
         <h3>{PROMISE[mode].title}</h3>
         <p>{PROMISE[mode].text}</p>
         <h3>With any provider</h3>
-        <p>Nothing is sent before its intention is saved.</p>
+        <p>No write is sent before its intention is saved.</p>
         <h3>Not promised</h3>
         <p>
           Without idempotency, the network or the provider can still create a duplicate, and so can a worker frozen just

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { useLink, usePoll, type Run } from './api'
 import { Benchmark } from './Benchmark'
+import { decodeId } from './format'
 import { Live } from './Live'
 import { RunDetail, RunList } from './Runs'
 import { Mark } from './ui'
@@ -55,7 +56,7 @@ export function App() {
         <LinkState />
       </header>
       <main ref={main} id="main" tabIndex={-1}>
-        {view === 'runs' ? id ? <RunDetail key={id} id={decodeURIComponent(id)} /> : <RunList /> : view === 'benchmark' ? <Benchmark /> : <Live />}
+        {view === 'runs' ? id ? <RunDetail key={id} id={decodeId(id)} /> : <RunList /> : view === 'benchmark' ? <Benchmark /> : <Live />}
       </main>
     </>
   )

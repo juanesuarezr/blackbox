@@ -25,7 +25,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 ::selection { background: var(--paper); color: var(--bg); }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-main:focus, #decide:focus { outline: none; }
+main:focus, #decide:focus, .recording:focus, .lane:focus, .detail:focus { outline: none; }
 a { color: inherit; text-decoration-color: var(--faint); text-underline-offset: 3px; }
 a:hover { text-decoration-color: currentColor; }
 button, input, textarea { font: inherit; color: inherit; }
@@ -44,6 +44,8 @@ h1.code { font-size: 19px; }
 h2.code { font-size: 14px; }
 .faint { color: var(--faint); }
 .hint { color: var(--faint); font-size: 12px; }
+/* Values of the user can be one long word. */
+.code, .hint, .facts dd, .notice, .decision, .pending li, .moments, .conditions, .claims dd, .disclosures, .agents dd, .rates th { overflow-wrap: anywhere; min-width: 0; }
 .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60ch; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .scroll { overflow-x: auto; position: relative; }
@@ -250,7 +252,7 @@ input[type='range']::-moz-range-thumb { width: 16px; height: 20px; border-radius
 .waterfall { table-layout: fixed; margin-top: 4px; }
 .waterfall th, .waterfall td { padding-block: 0; height: 26px; vertical-align: middle; }
 .waterfall .tool { width: 178px; }
-.waterfall .state { width: 150px; }
+.waterfall .state { width: 206px; }
 .waterfall .took { width: 72px; }
 .waterfall svg { display: block; }
 .waterfall .mark { display: flex; }
@@ -305,6 +307,7 @@ input[type='range']::-moz-range-thumb { width: 16px; height: 20px; border-radius
 .disclosures ::marker { color: var(--faint); }
 .agents > div { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 12px; padding: 2px 0; }
 .agents dd { color: var(--soft); }
+[aria-labelledby="losses"] h3 { margin-top: 14px; }
 .balance { width: auto; margin-top: 6px; }
 .balance .r { min-width: 84px; }
 .interval { display: flex; align-items: center; gap: 8px; white-space: nowrap; }

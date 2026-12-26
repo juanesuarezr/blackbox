@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, request, usePoll, useRun, type Agent, type Demo, type Event, type Fault, type Mode, type Variant } from './api'
+import { readQuestion } from './answers'
 import { Decision } from './Decision'
 import { Dependencies } from './Dependencies'
 import { clock, duration, offset, plural, usd } from './format'
-import { CHANNELS, describeCall, judge, readLane, type Channel, type Lane } from './lanes'
+import { CHANNELS, describeCall, findPending, isAnswered, isNondeterministic, isOpen, judge, nextPoll, readLane, type Channel, type Lane } from './lanes'
 import { Strip } from './Strip'
 import { Choice, Mark, Notice, useWidth, Waiting } from './ui'
 import { findFolds, timeline } from './waterfall'
@@ -51,10 +52,7 @@ export function Live() {
   const [fault, setFault] = useState<FaultName>(saved ? (saved.fault ?? 'none') : 'kill')
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<{ title: string; text?: string } | null>(null)
-  const { data: demo, error } = usePoll<Demo>(saved && `/api/demo/${saved.token}`, ({ agents }) => {
-    const states = VARIANTS.map((v) => agents[v].status)
-    return states.includes('running') ? 250 : states.includes('needs_human') ? 700 : null
-  })
+  const { data: demo, error } = usePoll<Demo>(saved && `/api/demo/${saved.token}`, nextPoll)
   // Its worker creates the run, so it does not exist before the first request.
   const { events } = useRun(demo?.agents.blackbox.log.length ? saved!.runId : null)
   const lost = error?.status === 404
@@ -66,7 +64,10 @@ export function Live() {
     setSaved(next)
   }
 
+  const recording = useRef<HTMLDivElement>(null)
+
   async function act(what: string, action: () => Promise<void>) {
+    if (busy) return
     setBusy(true)
     setProblem(null)
     try {
@@ -88,12 +89,13 @@ export function Live() {
     act('start the demo', async () => {
       const demo = await request<Demo>('/api/demo/start', { mode, fault: fault === 'none' ? null : fault })
       save({ token: demo.token, mode, fault: demo.fault, runId: demo.agents.blackbox.run_id, kills: {} })
+      recording.current?.focus({ preventScroll: true }) // the button is disabled now, and would lose it
     })
   const kill = () =>
     act('kill the processes', async () => {
+      const at = Date.now() / 1000
       const { killed } = await request<{ killed: Variant[] }>('/api/demo/kill', {})
       if (!killed.length) return setProblem({ title: 'No process was alive at that moment', text: 'Between two workers there is nothing to kill.' })
-      const at = Date.now() / 1000
       const kills = { ...saved!.kills }
       for (const variant of killed) kills[variant] = [...(kills[variant] ?? []), at]
       save({ ...saved!, kills })
@@ -106,10 +108,10 @@ export function Live() {
         <Choice legend="Payment provider" name="mode" value={mode} options={MODES} onChange={setMode} disabled={running} hint={MODE_HINT[mode]} />
         <Choice legend="Fault" name="fault" value={fault} options={FAULTS} onChange={setFault} disabled={running} hint={FAULT_HINT[fault]} />
         <div className="buttons">
-          <button type="submit" className="primary" disabled={busy || running}>
+          <button type="submit" className="primary" disabled={running}>
             {running ? 'Running' : demo ? 'Start again' : 'Start'}
           </button>
-          <button type="button" className="danger" onClick={kill} disabled={busy || !running}>
+          <button type="button" className="danger" onClick={kill} disabled={!running}>
             Kill process now
           </button>
         </div>
@@ -134,7 +136,7 @@ export function Live() {
           {error.message} Trying again every 2 seconds.
         </Notice>
       )}
-      <Recording demo={lost ? undefined : demo} events={lost ? [] : events} kills={saved?.kills ?? {}} mode={demo && !lost ? demo.mode : mode} stale={!!error} />
+      <Recording focus={recording} demo={lost ? undefined : demo} events={lost ? [] : events} kills={saved?.kills ?? {}} mode={demo && !lost ? demo.mode : mode} stale={!!error} />
     </>
   )
 }
@@ -153,17 +155,18 @@ function useNow(ticking: boolean) {
 const MIN_SPAN = 12
 
 interface RecordingProps {
+  focus: React.RefObject<HTMLDivElement | null>
   demo?: Demo
   events: Event[]
   kills: Saved['kills']
   mode: Mode
   stale: boolean // the server does not answer, so nothing is known to be still going on
 }
-function Recording({ demo, events, kills, mode, stale }: RecordingProps) {
+function Recording({ focus, demo, events, kills, mode, stale }: RecordingProps) {
   const [box, width] = useWidth()
   const [cursor, setCursor] = useState<number | null>(null)
   const states = demo && VARIANTS.map((v) => demo.agents[v].status)
-  const live = !!states?.some((s) => s === 'running' || s === 'needs_human')
+  const live = !!states?.some((s) => s === 'running' || s === 'needs_human') || (!!demo && VARIANTS.some((v) => isOpen(demo.agents[v])))
   const clockNow = useNow(live && !stale)
 
   const view = useMemo(() => {
@@ -192,10 +195,19 @@ function Recording({ demo, events, kills, mode, stale }: RecordingProps) {
   const answers = events.filter((e) => e.type === 'model_committed')
   const models = [...new Set(answers.map((e) => e.data.model as string))]
 
+  const byHand = VARIANTS.filter((v) => kills[v]?.length).map((v) => `${NAMES[v]} (${plural(kills[v]!.length, 'time')})`)
+  const labelOf = (options: readonly { value: string; label: string }[], value: string) => options.find((o) => o.value === value)?.label
+
   return (
-    <div className="recording">
+    <div ref={focus} className="recording" tabIndex={-1} role="group" aria-label="Recording">
       <div ref={box} className="gauge" />
       <ul className="conditions">
+        {demo && (
+          <li>
+            <strong>Recorded with:</strong> {labelOf(MODES, demo.mode)} provider, fault: {labelOf(FAULTS, demo.fault ?? 'none')}
+            {byHand.length > 0 && `. Killed by hand: ${byHand.join(', ')}`}.
+          </li>
+        )}
         <li>
           <strong>Injected latency:</strong> {demo ? `${demo.injected_latency_ms} ms are added` : 'a fixed delay is added'} before every request, so that
           you can see it.
@@ -208,11 +220,11 @@ function Recording({ demo, events, kills, mode, stale }: RecordingProps) {
           .
         </li>
         <li>
-          <strong>Same agent:</strong> both lanes run the same code, order, faults and supervisor.
+          <strong>Same agent:</strong> both lanes run the same code, planned fault and supervisor. Each has its own order number.
         </li>
       </ul>
       <p className="sr" aria-live="polite">
-        {states && VARIANTS.map((v, i) => states[i] !== 'running' && `${NAMES[v]}: ${judge(demo!.agents[v]).verdict}. `)}
+        {states && VARIANTS.map((v, i) => states[i] !== 'running' && `${NAMES[v]}: ${judge(demo!.agents[v], v === 'blackbox' ? events : []).verdict}. `)}
       </p>
       {VARIANTS.map((variant) => (
         <LaneView
@@ -245,19 +257,18 @@ interface LaneProps {
 
 function LaneView({ variant, agent, lane, events, ...chart }: LaneProps) {
   const { cursor } = chart
-  const verdict = agent && lane && judge(agent)
+  const verdict = agent && lane && judge(agent, events)
   const under = cursor === null ? undefined : lane?.calls.find((c) => c.start <= cursor && (c.end ?? chart.now) >= cursor)
-  const asked = events.findLast((e) => e.type === 'approval_requested')
-  const pending = asked && !events.some((e) => e.type === 'approval_decided' && e.data.approval_id === asked.data.approval_id) ? asked : null
+  const pending = findPending(events)
   const { payments = [], erp = [], emails = [] } = agent?.ledger ?? {}
   const total = payments.reduce((sum, p) => sum + p.amount_usd, 0)
   const tone = payments.length > 1 ? 'bad' : 'plain'
 
   return (
-    <section className={`lane ${variant}`} aria-labelledby={`lane-${variant}`}>
+    <section tabIndex={-1} className={`lane ${variant}`} aria-labelledby={`lane-${variant}`}>
       <header>
         <h2 id={`lane-${variant}`}>{NAMES[variant]}</h2>
-        <AgentStatus agent={agent} />
+        <AgentStatus agent={agent} events={events} />
         {pending && <a href={`#decide`} onClick={(e) => (e.preventDefault(), document.getElementById('decide')?.scrollIntoView({ block: 'center' }), document.getElementById('decide')?.focus())}>Answer it</a>}
         <p className="readout" aria-hidden="true">
           {cursor !== null && lane && `${offset(cursor)}  ${under ? describeCall(under) : 'no request'}`}
@@ -348,14 +359,7 @@ function LaneView({ variant, agent, lane, events, ...chart }: LaneProps) {
         <div id="decide" tabIndex={-1}>
           <Decision
             key={pending.data.approval_id}
-            question={{
-              id: pending.data.approval_id,
-              kind: pending.data.kind,
-              tool: pending.data.tool,
-              key: pending.data.business_key,
-              args: pending.data.args,
-              reason: pending.data.reason,
-            }}
+            question={readQuestion(pending, events)}
             ledger={({ pay_supplier: payments[0], update_erp: erp[0], send_confirmation: emails[0] } as Record<string, any>)[pending.data.tool] ?? null}
           />
         </div>
@@ -364,8 +368,10 @@ function LaneView({ variant, agent, lane, events, ...chart }: LaneProps) {
   )
 }
 
-function AgentStatus({ agent }: { agent?: Agent }) {
+function AgentStatus({ agent, events }: { agent?: Agent; events: Event[] }) {
   if (!agent) return <Mark tone="plain">Not started</Mark>
+  if (isNondeterministic(agent, events)) return <Mark tone="bad" icon="alert">BLACKBOX failed: not deterministic</Mark>
+  if (isAnswered(agent, events)) return <Mark tone="warn" icon="running">Answered, waiting to continue</Mark>
   switch (agent.status) {
     case 'running':
       return <Mark tone="plain" icon="running">Running</Mark>

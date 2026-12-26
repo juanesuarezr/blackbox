@@ -17,6 +17,7 @@ const PATHS = {
   next: 'M5 3l6 5-6 5z',
   last: 'M12 3v10M3.5 3l6 5-6 5z',
   equal: 'M3 6h10M3 10h10',
+  similar: 'M2.5 9.5C4.5 5.5 6.5 6 8 8s3.5 2.5 5.5-1.5',
   back: 'M10 3 5 8l5 5',
 }
 export type IconName = keyof typeof PATHS
@@ -52,9 +53,9 @@ const STATUS: Record<string, [Tone, IconName, string]> = {
   COMPLETED: ['ok', 'check', 'Completed'],
   FAILED: ['bad', 'cross', 'Failed'],
   NONDETERMINISTIC: ['bad', 'alert', 'Not deterministic'],
-  STARTED: ['plain', 'running', 'Sent'],
+  STARTED: ['plain', 'running', 'Started, outcome not recorded'],
   UNKNOWN: ['warn', 'alert', 'Unknown'],
-  CLEARED: ['warn', 'dot', 'Did not happen'],
+  CLEARED: ['warn', 'dot', 'Cleared by a person'],
   CONFLICT: ['bad', 'alert', 'Conflict'],
   COMMITTED: ['ok', 'check', 'Committed'],
   DENIED: ['bad', 'cross', 'Denied'],
@@ -62,9 +63,11 @@ const STATUS: Record<string, [Tone, IconName, string]> = {
 export function Status({ value }: { value: string }) {
   const [tone, icon, label] = STATUS[value] ?? ['plain', 'dot', value]
   return (
-    <Mark tone={tone} icon={icon}>
-      {label}
-    </Mark>
+    <span title={label}>
+      <Mark tone={tone} icon={icon}>
+        {label}
+      </Mark>
+    </span>
   )
 }
 

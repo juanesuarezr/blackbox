@@ -1,12 +1,8 @@
 import type { Json } from './api'
 
-export const usd = (value: number | string) =>
-  Number(value).toLocaleString('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: 0,
-    maximumFractionDigits: Number.isInteger(Number(value)) ? 0 : 6,
-  })
+const USD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 0, maximumFractionDigits: 12 })
+/** A string is formatted without going through a double, so it is never rounded. */
+export const usd = (value: number | string) => USD.format(value as number)
 
 export const seconds = (iso: string) => Date.parse(iso) / 1000
 
@@ -27,5 +23,14 @@ export const dateTime = (iso: string) =>
   new Date(iso).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+
+/** An id from the address bar, which anybody can edit. */
+export function decodeId(text: string): string {
+  try {
+    return decodeURIComponent(text)
+  } catch {
+    return text
+  }
+}
 
 export const pretty = (value: Json | undefined) => JSON.stringify(value, null, 2)
