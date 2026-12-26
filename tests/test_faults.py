@@ -269,10 +269,15 @@ def test_a_freeze_longer_than_the_client_timeout_still_delivers(env):
 
 
 @pytest.mark.parametrize(
-    "timeout, seen", [(5, "201 upstream-2 False\n"), (0.5, "ReadTimeout\n")]
+    "timeout, seen",
+    [
+        (5, "201 upstream-2 False\n"),
+        # Linux looks at the socket before the timeout, and the answer is already there.
+        (0.5, "ReadTimeout\n" if sys.platform == "darwin" else "201 upstream-2 False\n"),
+    ],
 )
 def test_freeze_before_holds_the_effect_and_then_delivers_its_answer(env, timeout, seen):
-    """A client timeout runs on during the freeze. If it ends first, the worker wakes up to it."""
+    """A client timeout runs on during the freeze. On macOS the worker then wakes up to it."""
     env.plan(Fault(match="pay", action="freeze_before", delay_s=1.5))
     worker, sent_at = env.worker(timeout=timeout), time.monotonic()
     go(worker)

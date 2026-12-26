@@ -37,7 +37,8 @@ class Fault(BaseModel):
 
     stop_after freezes the worker once its request took effect. freeze_before does it on arrival,
     and the request takes effect when the freeze ends. In both the answer is in the socket when the
-    worker wakes up, but after freeze_before a client timeout shorter than the freeze comes first.
+    worker wakes up. If the client timeout ended during the freeze, freeze_before shows it a timeout
+    on macOS, and the answer on Linux, where a socket is read before its timeout is looked at.
 
     `delay_s` is how long delay_request, delay_response and the freezes hold. On kill_before
     it means late delivery: the worker dies at once and its request still reaches the
