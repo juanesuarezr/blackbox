@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: 0.12.5 # as in the Dockerfile
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services: &postgres
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_USER: blackbox
+          POSTGRES_PASSWORD: blackbox
+          POSTGRES_DB: blackbox
+        ports: ["54329:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U blackbox"
+          --health-interval 1s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen --all-packages
+      - run: docker pull --quiet postgres:17 # the restart test gives its container only 60 s
+      - run: uv run --no-sync pytest
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/dashboard/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.22.0 # as in the Dockerfile
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0 # as in the Dockerfile
+          cache: pnpm
+          cache-dependency-path: apps/dashboard/web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build
+
+  # Shows that the benchmark works. Five runs per cell on a shared machine prove nothing else.
+  quick-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen --all-packages
+      # Outside the repository: a new file in it would count as uncommitted code.
+      - run: uv run --no-sync blackbox-bench --runs 5 --parallel 2 --out "$RUNNER_TEMP/quick/not-publishable.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-NOT-PUBLISHABLE
+          path: ${{ runner.temp }}/quick
+          if-no-files-found: error
