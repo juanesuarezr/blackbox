@@ -56,7 +56,10 @@ function Results({ summary }: { summary: Summary }) {
         <h1>Benchmark</h1>
         <p className="hint">
           {summary.total_runs.toLocaleString('en-US')} runs, {summary.runs_per_cell} per cell, {dateTime(summary.generated_at)}, commit{' '}
-          <span className="code">{summary.commit.slice(0, 10)}</span>
+          <span className="code">{summary.commit.slice(0, 10)}</span>.{' '}
+          <a href="#disclosures" onClick={(e) => (e.preventDefault(), document.getElementById('disclosures')?.scrollIntoView())}>
+            What to know before you trust this
+          </a>
         </p>
       </div>
       {!summary.publishable && (
@@ -69,6 +72,8 @@ function Results({ summary }: { summary: Summary }) {
           They are left out of every rate, and counted in their cells below.
         </Notice>
       )}
+      <Losses losses={findLosses(comparisons)} overhead={findOverhead(cells)} names={names} />
+      <Balance comparisons={comparisons.filter((c) => c.own.subcase === null)} coverage={findCoverage(cells)} />
       <div className="intro">
         <section aria-labelledby="disclosures">
           <h2 id="disclosures">Read this with the results</h2>
@@ -91,8 +96,6 @@ function Results({ summary }: { summary: Summary }) {
           </dl>
         </section>
       </div>
-      <Losses losses={findLosses(comparisons)} overhead={findOverhead(cells)} names={names} />
-      <Balance comparisons={comparisons.filter((c) => c.own.subcase === null)} coverage={findCoverage(cells)} />
       <Rates cells={cells} comparisons={comparisons} variants={variants} names={names} />
       <Times cells={cells} names={names} />
       <section aria-labelledby="environment">
