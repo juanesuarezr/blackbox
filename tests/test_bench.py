@@ -471,3 +471,54 @@ def test_an_interrupted_benchmark_leaves_nothing_and_continues(dsn, tmp_path, si
         assert_anonymous("\n".join(map(json.dumps, runs)) if path.suffix == ".gz" else path.read_text(), dsn)
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["total_runs"] == 108 and not summary["publishable"]
+
+
+def test_the_documentation_says_what_the_code_does():
+    page = " ".join((Path(__file__).parent.parent / "docs/benchmark.md").read_text().split())
+    texts = [*report.DISCLOSURES, *report.DEFINITIONS.values(), *SCENARIOS.values(), report.ERROR_RULE]
+    assert [text for text in texts if text not in page] == []
+
+
+def test_the_readme_says_what_the_results_say():
+    root = Path(__file__).parent.parent
+    readme = (root / "README.md").read_text()
+    summary = json.loads((root / "benchmarks/results/summary.json").read_text())
+    found = {(c["scenario"], c["subcase"], c["mode"], c["variant"]): c for c in summary["cells"]}
+
+    def rate(scenario, subcase, mode, metric, variant="blackbox"):
+        cell = found[scenario, subcase, mode, variant]
+        return f"{cell[metric]['k']}/{cell['n']}"
+
+    rows = re.findall(r"^\| (queryable|opaque) \| (\w+) \| (.+) \|$", readme, re.M)
+    assert len(rows) == 10
+    for mode, scenario, shown in rows:
+        expected = [rate(scenario, None, mode, "duplicates", variant) for variant in VARIANTS]
+        assert shown.split(" | ") == [*expected, rate(scenario, None, mode, "needs_human")]
+
+    duplicated = {key[:3] for key, cell in found.items() if key[3] != "direct" and cell["duplicates"]["k"]}
+    assert {(s, m) for s, sub, m in duplicated if sub is None} <= {(s, m) for m, s, _ in rows}
+
+    together = [rate("concurrency", "rivals_together", "queryable", "duplicates", v) for v in VARIANTS[:1:-1]]
+    recovery = [
+        found["server_crash", None, "queryable", v]["recovery_ms"]["p50"] / 1000 for v in VARIANTS[:1:-1]
+    ]
+    control = [found["control", None, "queryable", v] for v in VARIANTS]
+    direct, _, lookup, own = (round(cell["duration_ms"]["p50"], -1) for cell in control)
+    asked = rate("server_crash", "payments_kill_before", "opaque", "needs_human")
+    alone = rate("server_crash", "payments_kill_before", "opaque", "completed", "direct")
+    [repeated] = {rate("duplicate_delivery", None, m, "duplicates") for m in ("queryable", "opaque")}
+    text = " ".join(readme.split())
+    for claim in (
+        f"delivers the payment twice ({repeated}, with a queryable or an opaque provider)",
+        f"later than declared ({rate('unknown_outcome', 'late_arrival', 'queryable', 'duplicates')})",
+        f"takes effect ({rate('concurrency', 'frozen_before_payment', 'queryable', 'duplicates')})",
+        f"start together ({together[0]} against {together[1]} with the lookup)",
+        f"in about {recovery[1]:.1f} s, against {recovery[0]:.1f} s",
+        f"asked a person in {asked} runs. The direct version finished {alone} alone",
+        f"about {own:.0f} ms, against {direct:.0f} ms with nothing and {lookup:.0f} ms with checkpoints",
+        f"{control[3]['db_writes_p50']:g} database writes, against {control[2]['db_writes_p50']:g}",
+        f"{summary['total_runs']:,} runs, at least"
+        f" {min(c['n'] for c in summary['cells'] if c['subcase'] is None)} valid ones per cell."
+        f" {summary['harness_errors']} had harness errors",
+    ):
+        assert claim in text
