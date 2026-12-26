@@ -23,6 +23,8 @@ If it finds the first note without the second, it does not guess. What it does n
 
 ## See it
 
+**In the browser, nothing to install:** [recorded real runs and the benchmark](https://blackbox-recovery.vercel.app). To run it live:
+
 You need Git and Docker, running:
 
     git clone https://github.com/juanesuarezr/blackbox.git
@@ -252,6 +254,8 @@ Needs [uv](https://docs.astral.sh/uv/), Docker, and Node.js with pnpm for the we
     uv run python examples/financial-agent/main.py
 
     cd apps/dashboard/web && pnpm install && pnpm test && pnpm build
+
+`node record.mjs` there records the demo again, and `pnpm build:recorded` builds the static site from it.
 
 `tests/test_compose.sh` clones the last commit, starts it with one command and checks the demo.
 

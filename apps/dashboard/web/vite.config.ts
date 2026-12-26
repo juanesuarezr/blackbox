@@ -3,6 +3,7 @@ import { defineConfig, loadEnv } from 'vite'
 
 export default defineConfig(({ mode }) => ({
   plugins: [react()],
+  ...(mode === 'recorded' && { publicDir: 'recorded', build: { outDir: 'dist-recorded' } }),
   server: {
     host: '127.0.0.1',
     proxy: {

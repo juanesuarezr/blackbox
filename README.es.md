@@ -22,6 +22,10 @@ Es una librería de Python que guarda esa libreta en Postgres.
 
 ## Pruébalo
 
+**En el navegador, sin instalar nada:** [ejecuciones reales grabadas y el benchmark](https://blackbox-recovery.vercel.app) (en inglés).
+
+Para verlo en vivo:
+
 Necesitas Git y Docker, en marcha:
 
     git clone https://github.com/juanesuarezr/blackbox.git

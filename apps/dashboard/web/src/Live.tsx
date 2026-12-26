@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ApiError, request, usePoll, useRun, type Agent, type Demo, type Event, type Fault, type Mode, type Variant } from './api'
+import { ApiError, RECORDED, request, usePoll, useRun, type Agent, type Demo, type Event, type Fault, type Mode, type Variant } from './api'
 import { readQuestion } from './answers'
 import { Decision } from './Decision'
 import { Dependencies } from './Dependencies'
@@ -30,7 +30,7 @@ const FAULT_HINT: Record<FaultName, string> = {
   kill: 'SIGKILL once the payment is recorded, before its answer arrives.',
   drop_response: 'The payment is recorded and the connection is cut.',
   model_down: 'The main model answers 503 every time.',
-  none: 'Nothing fails, unless you kill the processes by hand.',
+  none: RECORDED ? 'Nothing fails.' : 'Nothing fails, unless you kill the processes by hand.',
 }
 export const NAMES: Record<Variant, string> = { direct: 'Without BLACKBOX', blackbox: 'With BLACKBOX' }
 const VARIANTS = ['direct', 'blackbox'] as const
@@ -44,22 +44,24 @@ interface Saved {
   kills: Partial<Record<Variant, number[]>>
 }
 const KEY = 'blackbox-demo'
-const restore = (): Saved | null => JSON.parse(sessionStorage.getItem(KEY) ?? 'null')
+const NO_KILLS = {}
+const restore = (): Saved | null => RECORDED ? null : JSON.parse(sessionStorage.getItem(KEY) ?? 'null')
 
 const nameModel = (model: string) => `${model}, ${model.startsWith('scripted') ? 'a script and not an LLM' : 'a real LLM'}`
 
 export function Live() {
-  const [saved, setSaved] = useState(restore)
-  const [mode, setMode] = useState<Mode>(saved?.mode ?? 'queryable')
-  const [fault, setFault] = useState<FaultName>(saved ? (saved.fault ?? 'none') : 'kill')
+  const [started, setSaved] = useState(restore)
+  const [mode, setMode] = useState<Mode>(started?.mode ?? 'queryable')
+  const [fault, setFault] = useState<FaultName>(started ? (started.fault ?? 'none') : 'kill')
+  const saved: Saved | null = RECORDED ? { token: `${mode}-${fault}`, mode, fault: null, runId: null, kills: NO_KILLS } : started
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<{ title: string; text?: string } | null>(null)
   const { data: demo, error } = usePoll<Demo>(saved && `/api/demo/${saved.token}`, nextPoll)
   // Its worker creates the run, so it does not exist before the first request.
-  const { events } = useRun(demo?.agents.blackbox.log.length ? saved!.runId : null)
+  const { events } = useRun(demo?.agents.blackbox.log.length ? demo!.agents.blackbox.run_id : null)
   const lost = error?.status === 404
   const starting = !!saved && !demo && !error
-  const running = starting || (!lost && !!demo && VARIANTS.some((v) => demo.agents[v].status === 'running'))
+  const running = !RECORDED && (starting || (!lost && !!demo && VARIANTS.some((v) => demo.agents[v].status === 'running')))
 
   function save(next: Saved) {
     sessionStorage.setItem(KEY, JSON.stringify(next))
@@ -105,18 +107,18 @@ export function Live() {
 
   return (
     <>
-      <h1 className="sr">Live demo</h1>
+      <h1 className="sr">{RECORDED ? 'Recorded demo' : 'Live demo'}</h1>
       <form className="controls" onSubmit={(e) => (e.preventDefault(), start())}>
         <Choice legend="Payment provider" name="mode" value={mode} options={MODES} onChange={setMode} disabled={running} hint={MODE_HINT[mode]} />
         <Choice legend="Fault" name="fault" value={fault} options={FAULTS} onChange={setFault} disabled={running} hint={FAULT_HINT[fault]} />
-        <div className="buttons">
+        {!RECORDED && (<div className="buttons">
           <button type="submit" className="primary" disabled={running}>
             {running ? 'Running' : demo ? 'Start again' : 'Start'}
           </button>
           <button type="button" className="danger" onClick={kill} disabled={!running}>
             Kill process now
           </button>
-        </div>
+        </div>)}
       </form>
       {problem && (
         <Notice tone="bad" title={problem.title}>
@@ -138,7 +140,7 @@ export function Live() {
           {error.message} Trying again every 2 seconds.
         </Notice>
       )}
-      <Recording focus={recording} demo={lost ? undefined : demo} events={lost ? [] : events} kills={saved?.kills ?? {}} mode={demo && !lost ? demo.mode : mode} stale={!!error} />
+      <Recording focus={recording} demo={lost ? undefined : demo} events={lost ? [] : events} kills={saved?.kills ?? NO_KILLS} mode={demo && !lost ? demo.mode : mode} stale={!!error} />
     </>
   )
 }

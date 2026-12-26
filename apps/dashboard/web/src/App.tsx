@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
-import { useLink, usePoll, type Run } from './api'
+import { RECORDED, useLink, usePoll, type Run } from './api'
 import { Benchmark } from './Benchmark'
 import { decodeId } from './format'
 import { Live } from './Live'
@@ -7,7 +7,7 @@ import { RunDetail, RunList } from './Runs'
 import { Mark } from './ui'
 
 // Hash routes: the server only knows the files of the build.
-const VIEWS = { live: 'Live', runs: 'Runs', benchmark: 'Benchmark' }
+const VIEWS = { live: RECORDED ? 'Demo' : 'Live', runs: 'Runs', benchmark: 'Benchmark' }
 
 function useHash() {
   return useSyncExternalStore(
@@ -53,9 +53,15 @@ export function App() {
             </a>
           ))}
         </nav>
-        <LinkState />
+        {!RECORDED && <LinkState />}
       </header>
       <main ref={main} id="main" tabIndex={-1}>
+        {RECORDED && (
+          <p className="recorded">
+            <strong>This is a recording.</strong> These runs and their faults really happened. The services and the
+            payments were simulated, and where a person had to answer, a script did. Nothing runs here. <a href="https://github.com/juanesuarezr/blackbox">Run it yourself</a>
+          </p>
+        )}
         {view === 'runs' ? id ? <RunDetail key={id} id={decodeId(id)} /> : <RunList /> : view === 'benchmark' ? <Benchmark /> : <Live />}
       </main>
     </>

@@ -118,6 +118,11 @@ export interface Demo {
   agents: Record<Variant, Agent>
 }
 
+/** The static site: real runs saved by record.mjs, and no server behind it. */
+export const RECORDED = import.meta.env.MODE === 'recorded'
+
+export const recordedPath = (path: string) => `${path.replace('/state?seq=', '/state-').replace(/\?.*/, '')}.json`
+
 export const FINAL = ['COMPLETED', 'FAILED', 'NONDETERMINISTIC']
 const RETRY_MS = 2000
 
@@ -154,7 +159,7 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   let response: Response
   let text: string
   try {
-    response = await fetch(path, {
+    response = await fetch(RECORDED ? recordedPath(path) : path, {
       signal,
       ...(body === undefined
         ? {}
@@ -208,7 +213,7 @@ export function usePoll<T>(path: string | null, every: (data: T) => number | nul
         setState((old) => ({ path, data: old.path === path ? old.data : undefined, error }))
         next = error.status === 404 ? null : RETRY_MS
       }
-      if (next !== null && !abort.signal.aborted) timer = window.setTimeout(load, next)
+      if (next !== null && !RECORDED && !abort.signal.aborted) timer = window.setTimeout(load, next)
     }
     load()
     return () => {
