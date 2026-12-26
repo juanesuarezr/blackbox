@@ -85,6 +85,18 @@ bb.start(purchase_agent, {"po_id": "PO-1", "amount_usd": 10_000}, run_id="PO-1")
 
 A YAML [policy](docs/architecture.md#policies) can also deny a call or ask a person first.
 
+### With LangGraph
+
+```python
+from blackbox.langgraph import protect
+
+agent = create_agent(model, protect(bb, [pay_supplier]), checkpointer=checkpointer)
+```
+
+A resumed LangGraph runs the interrupted step again, and pays again. With `protect` it does not, and it stops with
+LangGraph's own `interrupt()` when only a person can tell. [An example with a real kill](examples/langgraph-agent/main.py)
+pays twice without it and one time with it. [How it works, and its limits](docs/langgraph.md).
+
 ## How it works
 
 ```
@@ -215,11 +227,12 @@ test it.
 - [AWS durable execution](https://docs.aws.amazon.com/durable-execution/sdk-reference/error-handling/errors/)
   can refuse to repeat an interrupted step, and tells you to check the external system yourself.
 - [LangGraph](https://docs.langchain.com/oss/python/langgraph/fault-tolerance) gives the same advice:
-  treat a missing record as unknown and ask the provider. Your nodes have to do it.
+  treat a missing record as unknown and ask the provider. Your nodes have to do it, or
+  [`protect`](docs/langgraph.md) does it for their tools.
 - [Pydantic AI](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) runs its agents on
   Temporal, DBOS, Restate and others. [Temporal](https://docs.temporal.io/ai) and
-  [Restate](https://docs.restate.dev/ai) integrate with several agent frameworks. BLACKBOX has no
-  adapters.
+  [Restate](https://docs.restate.dev/ai) integrate with several agent frameworks. BLACKBOX only has
+  one for LangGraph.
 - [agent-ledger](https://github.com/rune0-dev/agent-ledger) adds a ledger and approvals to tool calls.
 - Research: [a fault-injection study of agent tool calls](https://arxiv.org/abs/2611.23353) and
   [recovery planned from declared provider capabilities](https://arxiv.org/abs/2610.41453).
@@ -243,7 +256,7 @@ test it.
 | [`packages/fault-injection`](packages/fault-injection/src/blackbox_faults) | The proxy that breaks requests and kills processes |
 | [`apps/demo`](apps/demo/src/blackbox_demo), [`apps/dashboard`](apps/dashboard) | Simulated services, agents and web interface |
 | [`benchmarks`](benchmarks/src/blackbox_bench) | Scenarios, runner and report |
-| [`docs`](docs) | [Guarantees](docs/guarantees.md), [architecture](docs/architecture.md), [benchmark](docs/benchmark.md), [dashboard API](docs/api.md) |
+| [`docs`](docs) | [Guarantees](docs/guarantees.md), [LangGraph](docs/langgraph.md), [architecture](docs/architecture.md), [benchmark](docs/benchmark.md), [dashboard API](docs/api.md) |
 
 ## Development
 

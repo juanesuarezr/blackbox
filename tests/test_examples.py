@@ -29,3 +29,8 @@ def test_multi_agent(dsn):
     processes, payments, payers = map(set, zip(*agents))
     assert len(processes) == 2 and len(payments) == 1 and payers < processes
     assert "Payments made: 1" in shown
+
+
+def test_langgraph_agent(dsn):
+    shown = run("langgraph-agent", dsn)
+    assert re.findall(r"Payments made: (\d)", shown) == ["2", "1"], shown

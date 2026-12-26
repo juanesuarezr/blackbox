@@ -239,6 +239,7 @@ class Blackbox:
                         f" its annotation: {error}"
                     ) from error
 
+            wrapper.blackbox_spec = spec
             return wrapper
 
         return decorate

@@ -5,7 +5,7 @@ description = "BLACKBOX live demo"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
-    "blackbox",
+    "blackbox-recovery",
     "blackbox-dashboard",
     "blackbox-engine",
     "blackbox-faults",

@@ -53,6 +53,7 @@ El proceso se mata de verdad. Los servicios y los pagos son simulados.
 ## Sigue leyendo (en inglés)
 
 - [Cómo añadirlo a un agente](README.md#add-it-to-an-agent)
+- [Cómo usarlo con LangGraph](docs/langgraph.md)
 - [Resultados medidos](README.md#benchmark) y [dónde pierde](README.md#where-blackbox-loses)
 - [Garantías y sus condiciones](docs/guarantees.md)
 - [Arquitectura](docs/architecture.md)

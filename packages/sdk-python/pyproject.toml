@@ -1,19 +1,33 @@
 [project]
-name = "blackbox"
+name = "blackbox-recovery"
 version = "0.1.0"
 description = "Crash recovery for AI agents without repeating external actions"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
+readme = "README.md"
+authors = [{ name = "juanesuarezr" }]
+keywords = ["ai-agents", "crash-recovery", "idempotency", "durable-execution", "langgraph", "postgres"]
 requires-python = ">=3.12"
 dependencies = [
-    "blackbox-engine",
-    "blackbox-policy",
+    "blackbox-engine==0.1.0",
+    "blackbox-policy==0.1.0",
     "httpx>=0.27",
     "pydantic>=2",
 ]
 
+[project.optional-dependencies]
+langgraph = ["langgraph>=1.2,<2"]
+
 [project.scripts]
 blackbox = "blackbox.cli:main"
+
+[project.urls]
+Homepage = "https://blackbox-recovery.vercel.app"
+Repository = "https://github.com/juanesuarezr/blackbox"
 
 [build-system]
 requires = ["uv_build>=0.12,<0.13"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "blackbox"  # on PyPI, "blackbox" is another project
