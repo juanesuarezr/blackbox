@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import socket
+import sys
 import threading
 import time
 import traceback
@@ -59,12 +60,20 @@ class _Execution:
     def __init__(self, executor: Executor):
         self._executor = executor
         self._busy = False
+        self._handling = sys.exception()  # by whoever started the run: not our business
         self.position = 0
         self.stopped: BaseException | None = None
 
     def call(self, perform: Callable[[Executor, int], T]) -> T:
         if self.stopped is not None:
             raise self.stopped  # the agent swallowed it
+        # Cleaning up after an interruption: a replay would not make this call here.
+        error = sys.exception()
+        while error is not None and error is not self._handling:
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                self.stopped = error
+                raise error
+            error = error.__context__
         if self._busy:
             # A replay would not repeat it, and every later position would shift.
             raise RuntimeError("a wrapped call cannot be made inside another one or in parallel")
@@ -103,7 +112,10 @@ class Blackbox:
     the run as NONDETERMINISTIC when a replay does not match.
 
     Wrapped calls are synchronous and one at a time. When a run has to stop, they raise a Halt,
-    a BaseException. An agent that swallows it gets it again from every later call.
+    a BaseException. An agent that swallows it gets it again from every later call. A call made
+    while handling a KeyboardInterrupt or SystemExit, as in a `finally`, raises that instead.
+
+    Runs cannot be nested: an agent calls another agent as a plain function.
 
     `lease_ttl` is how long a dead worker's run stays unavailable to others. The tables are
     created on first use.
@@ -158,6 +170,10 @@ class Blackbox:
         Arguments must be JSON. A result is stored as JSON and, if the function has a return
         annotation, rebuilt from it with Pydantic, the first time as in a replay. `redact` hides
         those arguments in the journal, but not in the input or the result of the run.
+
+        An exception of the function never reaches the agent as such. A read is retried, and a
+        write is recovered as its capabilities allow; if it definitely failed, the agent gets
+        ToolFailed with the original error as text, the first time as in a replay.
 
         The original function stays available as `__wrapped__`.
         """
@@ -264,6 +280,9 @@ class Blackbox:
         those that are not a JSON object, or that make `validate` raise. ModelsExhausted means
         that all of them failed. The answer is stored before it is returned, and a replay only
         runs `validate` on it again, so `validate` must be deterministic.
+
+        A provider that does not report `usage` is recorded as costing 0, so a policy limit on
+        the model cost cannot act on it.
         """
         return _execution("model").call(
             lambda executor, position: complete(executor, position, providers, messages, validate)
@@ -287,8 +306,6 @@ class Blackbox:
         name = getattr(agent, "__name__", None)
         if self._agents.get(name) is not agent:
             raise ValueError(f"{name} is not an agent of this Blackbox")
-        if run_id is None and _current.get() is not None:
-            raise RuntimeError("a run started inside another needs a run_id, or a replay repeats it")
         run_id = self._ready().create_run(name, input, run_id, labels)
         return self.resume(run_id) or self._outcome(run_id)
 
@@ -308,6 +325,9 @@ class Blackbox:
 
         In the main thread, SIGTERM or SIGINT let the current run finish and then return; a
         second one acts as usual. With `once`, return after at most one run.
+
+        An agent that raises SystemExit fails its run, as any worker would exit in turn. If it
+        interrupted a write it does stop this worker, and the next one resolves the doubt.
         """
         if not self._agents:
             raise ValueError("no agent is registered")
@@ -329,7 +349,7 @@ class Blackbox:
                 try:
                     lease = self._ready().claim(self._owner, self._ttl, agents=list(self._agents))
                     if lease is not None:
-                        log.info("run %s: %s", lease.run_id, self._execute(lease).status)
+                        log.info("run %s: %s", lease.run_id, self._execute(lease, lambda: not stopping).status)
                 except StoreUnavailable as error:
                     if once:
                         raise
@@ -344,6 +364,9 @@ class Blackbox:
                 signal.signal(number, handler)
 
     def _ready(self) -> Store:
+        if _current.get() is not None:
+            # The outcome of the inner run would not be in the journal of the outer one.
+            raise RuntimeError("runs cannot be nested: call the other agent as a plain function")
         if not self._migrated:
             self._store.migrate()
             self._migrated = True
@@ -353,7 +376,8 @@ class Blackbox:
         run = self._store.get_run(run_id)
         return RunResult(run_id, run.status, run.result)
 
-    def _execute(self, lease: Lease) -> RunResult:
+    def _execute(self, lease: Lease, exit_fails: Callable[[], bool] = lambda: False) -> RunResult:
+        """`exit_fails` tells whether a SystemExit is the agent's own, and so fails the run."""
         done = threading.Event()
         heartbeats = threading.Thread(
             target=self._keep_alive,
@@ -363,7 +387,7 @@ class Blackbox:
         )
         heartbeats.start()
         try:
-            self._run(lease)
+            self._run(lease, exit_fails)
         except StoreUnavailable:
             raise
         except Halt as halt:
@@ -386,23 +410,34 @@ class Blackbox:
         finally:
             store.close()
 
-    def _run(self, lease: Lease) -> None:
+    def _run(self, lease: Lease, exit_fails: Callable[[], bool]) -> None:
         store = self._store
         run = store.get_run(lease.run_id)
         execution = _Execution(Executor(store, self._policy, lease))
-        status, result, error = RunStatus.COMPLETED, None, None
+        result = failure = None
         token = _current.set(execution)
         try:
             result = to_jsonable_python(self._agents[run.agent](run.input), round_trip=True)
             json.dumps(result, allow_nan=False)
-        except Exception as failure:
-            status, result = RunStatus.FAILED, None
-            error = "".join(traceback.format_exception_only(failure)).strip()
+        except (Exception, SystemExit) as raised:
+            failure = raised
         finally:
             _current.reset(token)
-        if execution.stopped is not None:
-            raise execution.stopped
-        journaled = [e.position for e in store.events(lease.run_id) if e.position is not None]
+        stopped = execution.stopped
+        if stopped is None and isinstance(failure, SystemExit):
+            stopped = failure
+        if stopped is not None and not (isinstance(stopped, SystemExit) and exit_fails()):
+            raise stopped
+        events = store.events(lease.run_id)
+        if stopped is not None:
+            if events[-1].type in ("call_started", "call_unknown"):
+                raise stopped  # a finished run would hide that this write is in doubt
+            failure = stopped
+        status, error = RunStatus.COMPLETED, None
+        if failure is not None:
+            status, result = RunStatus.FAILED, None
+            error = "".join(traceback.format_exception_only(failure)).strip()
+        journaled = [e.position for e in events if e.position is not None]
         if max(journaled, default=-1) >= execution.position:
             ending = f"raised {error}" if error else "returned"
             status, result = RunStatus.NONDETERMINISTIC, None

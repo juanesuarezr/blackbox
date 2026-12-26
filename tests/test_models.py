@@ -56,7 +56,12 @@ class Server:
                     self.send_response(status)
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
-                    self.wfile.write(payload)
+                    if step == "drip":
+                        for byte in payload:
+                            self.wfile.write(bytes([byte]))
+                            time.sleep(0.05)
+                    else:
+                        self.wfile.write(payload)
                 except OSError:
                     pass  # the client gave up
 
@@ -166,6 +171,20 @@ def test_failed_request_falls_back(bb, run, server, step, reason):
     assert of(bb, "model_committed")[0]["provider"] == "b"
 
 
+def test_answer_that_drips_past_the_timeout_falls_back(bb, run, server):
+    first = server.provider("a", "drip", timeout=0.4)
+    assert run(lambda: ask(bb, first, server.provider("b"))) == Answer(tool="pay")
+    [fallback] = of(bb, "model_fallback")
+    assert fallback["reason"] == "timeout"
+    assert 400 <= fallback["latency_ms"] < 600
+
+
+def test_api_key_that_cannot_be_a_header_falls_back(bb, run, server):
+    first = server.provider("a", api_key="sk-sécret-key")
+    assert run(lambda: ask(bb, first, server.provider("b"))) == Answer(tool="pay")
+    assert server.names() == ["b"]
+
+
 def test_provider_that_is_down_falls_back(bb, run, server):
     down = ModelProvider("down", "http://127.0.0.1:1/v1", "m")
     assert run(lambda: ask(bb, down, server.provider("b"))) == Answer(tool="pay")
@@ -245,9 +264,16 @@ def test_answer_that_cannot_be_stored_is_not_returned(bb, server, monkeypatch):
     assert seen == []
 
 
-@pytest.mark.parametrize("key", [SECRET, SECRET + "\n"])
-def test_api_key_never_reaches_the_database_or_an_error(bb, run, server, dsn, schema, key):
-    echo = json.dumps({"other": f"your key is {SECRET}"})
+ESCAPED = "".join(f"\\u{ord(c):04x}" for c in SECRET)
+
+
+@pytest.mark.parametrize("key", [SECRET, SECRET + "\n", SECRET + " "])
+@pytest.mark.parametrize("echoed", [SECRET, ESCAPED])
+def test_api_key_never_reaches_the_database_or_an_error(
+    bb, run, server, dsn, schema, key, echoed
+):
+    echo = f'{{"other": "your key is {echoed}"}}'
+    assert SECRET in json.loads(echo)["other"]
     providers = [
         server.provider("a", 401, api_key=key),
         server.provider("b", echo, echo, api_key=key),
@@ -263,6 +289,11 @@ def test_api_key_never_reaches_the_database_or_an_error(bb, run, server, dsn, sc
     with psycopg.connect(dsn, options=f"-c search_path={schema}") as conn:
         for table in ("runs", "events", "operations", "approvals"):
             assert SECRET not in str(conn.execute(f"SELECT * FROM {table}").fetchall())
+
+
+def test_api_key_echoed_in_a_valid_answer_is_redacted(bb, run, server):
+    first = server.provider("a", f'{{"tool": "{ESCAPED}"}}', api_key=SECRET)
+    assert run(lambda: ask(bb, first)) == Answer(tool="[REDACTED]")
 
 
 def test_changed_messages_are_nondeterministic_but_changed_providers_are_not(

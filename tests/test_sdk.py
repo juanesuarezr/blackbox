@@ -316,6 +316,115 @@ def test_interruption_propagates_and_leaves_the_run_claimable(bb, db, interrupti
     assert db.store.get_run("r").status == RunStatus.RUNNING
 
 
+@pytest.fixture
+def shop(bb):
+    """An agent that pays, runs `interrupt` in its first pass, and ships while cleaning up."""
+
+    def shop(interrupt, cleanup="finally"):
+        effects, passes = [], []
+
+        @bb.tool(effect="write", **KEY)
+        def pay(po):
+            effects.append("pay")
+
+        @bb.tool(effect="write", **KEY)
+        def ship(po):
+            effects.append("ship")
+
+        @bb.agent
+        def agent(order):
+            passes.append(1)
+            try:
+                try:
+                    pay(1)
+                    if len(passes) == 1:
+                        interrupt()
+                except BaseException:
+                    if cleanup == "converted":
+                        raise ValueError("cleanup")
+                    raise
+            finally:
+                ship(1)
+
+        return agent, effects
+
+    return shop
+
+
+def ctrl_c():
+    signal.raise_signal(signal.SIGINT)
+
+
+@pytest.mark.parametrize("cleanup", ["finally", "converted"])
+@pytest.mark.parametrize("interrupt", [ctrl_c, sys.exit])
+def test_interrupted_agent_makes_no_calls_while_cleaning_up(bb, db, shop, interrupt, cleanup):
+    agent, effects = shop(interrupt, cleanup)
+    with pytest.raises((KeyboardInterrupt, SystemExit)):
+        bb.start(agent, {}, "r")
+    assert effects == ["pay"]
+    db.expire("r")
+    assert bb.resume("r").status == "COMPLETED"
+    assert effects == ["pay", "ship"]
+
+
+def test_second_ctrl_c_interrupts_the_run_of_a_worker(bb, db, shop):
+    agent, effects = shop(lambda: (ctrl_c(), ctrl_c()))
+    db.store.create_run("agent", {}, "r")
+    with pytest.raises(KeyboardInterrupt):
+        bb.work()
+    assert effects == ["pay"]
+    db.expire("r")
+    assert bb.resume("r").status == "COMPLETED"
+    assert effects == ["pay", "ship"]
+
+
+def test_run_started_while_handling_an_interruption_works(bb, shop):
+    agent, effects = shop(lambda: None)
+    try:
+        raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        assert bb.start(agent, {}).status == "COMPLETED"
+    assert effects == ["pay", "ship"]
+
+
+def test_agent_that_exits_fails_its_run_and_not_the_worker(bb, db, shop):
+    agent, effects = shop(lambda: sys.exit(3))
+    db.store.create_run("agent", {}, "r")
+    bb.work(once=True)
+    run = db.store.get_run("r")
+    assert (run.status, run.error) == ("FAILED", "SystemExit: 3")
+    assert effects == ["pay"]
+
+
+def test_signal_that_exits_stops_the_worker_and_not_the_run(bb, db, shop):
+    before = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(5))
+    try:
+        shop(lambda: [signal.raise_signal(signal.SIGTERM) for _ in range(2)])
+        db.store.create_run("agent", {}, "r")
+        with pytest.raises(SystemExit):
+            bb.work()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert db.store.get_run("r").status == "RUNNING"
+
+
+def test_write_that_exits_is_not_hidden_by_a_failed_run(bb, db):
+    @bb.tool(effect="write", **KEY)
+    def pay(po):
+        sys.exit(3)
+
+    @bb.agent
+    def agent(order):
+        pay(1)
+
+    db.store.create_run("agent", {}, "r")
+    with pytest.raises(SystemExit):
+        bb.work(once=True)
+    db.expire("r")
+    bb.work(once=True)
+    assert db.store.get_run("r").status == "NEEDS_HUMAN"
+
+
 # Tools
 
 
@@ -532,18 +641,26 @@ def test_unknown_agents_and_runs(bb, db):
     assert db.store.get_run("r").status == "PENDING"
 
 
-def test_run_inside_a_run_needs_an_id(bb):
+def test_runs_cannot_be_nested(bb, db):
     @bb.agent
     def child(order):
         return "child"
 
     @bb.agent
     def parent(order):
-        with pytest.raises(RuntimeError, match="run_id"):
-            bb.start(child, {})
-        return bb.start(child, {}, "child").result
+        nested = (
+            lambda: bb.start(child, {}, "child"),
+            lambda: bb.resume("child"),
+            lambda: bb.work(once=True),
+        )
+        for call in nested:
+            with pytest.raises(RuntimeError, match="plain function"):
+                call()
+        return child({})
 
+    db.store.create_run("child", {}, "child")
     assert bb.start(parent, {}).result == "child"
+    assert db.store.get_run("child").status == "PENDING"
 
 
 @pytest.mark.parametrize("outage", [False, True])
@@ -647,7 +764,10 @@ def test_worker_command_finishes_its_run_when_told_to_stop(db, script, tmp_path,
     assert db.store.get_run("later").status == "PENDING"
 
 
-@pytest.mark.parametrize("target", ["shop", "missing:bb", "shop:nothing", "shop:buy"])
+@pytest.mark.parametrize(
+    "target",
+    ["shop", "missing:bb", "shop:nothing", "shop:buy", "nopkg.mod:bb", "shop.x:bb", ".x:bb"],
+)
 def test_worker_command_rejects_a_bad_target(script, tmp_path, target):
     script("pass")
     command = [str(Path(sys.executable).parent / "blackbox"), "worker", target]

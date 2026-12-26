@@ -27,7 +27,12 @@ class ModelsExhausted(Exception):
 
 @dataclass(frozen=True)
 class ModelProvider:
-    """An OpenAI-compatible endpoint. `timeout` limits each network wait, in seconds."""
+    """An OpenAI-compatible endpoint.
+
+    `timeout`, in seconds, limits each network wait and is also the deadline to receive the
+    whole answer. The deadline is checked when data arrives, so a stall just before it can take
+    up to twice as long. Response headers that arrive byte by byte are not covered.
+    """
 
     name: str
     base_url: str
@@ -73,7 +78,7 @@ def complete(
                     answer = json.loads(json.loads(text)["choices"][0]["message"]["content"])
                     if not isinstance(answer, dict):
                         raise TypeError("expected a JSON object")
-                    json.dumps(answer, allow_nan=False)  # or it could not be stored
+                    answer = _storable(answer, provider.api_key)
                     value = validate(copy.deepcopy(answer))
                 except Exception as error:
                     reason = f"invalid answer: {type(error).__name__}: {error}"
@@ -91,8 +96,11 @@ def complete(
 def _request(provider: ModelProvider, messages: list[dict]) -> tuple[str | None, str | None]:
     """The body of a successful response, or None and why there is none."""
     headers = {"Authorization": f"Bearer {provider.api_key}"} if provider.api_key else {}
+    deadline = time.monotonic() + provider.timeout
+    body = bytearray()
     try:
-        response = httpx.post(
+        with httpx.stream(
+            "POST",
             f"{provider.base_url.rstrip('/')}/chat/completions",
             headers=headers,
             json={
@@ -102,16 +110,27 @@ def _request(provider: ModelProvider, messages: list[dict]) -> tuple[str | None,
                 "temperature": 0,
             },
             timeout=provider.timeout,
-        )
-    except (httpx.HTTPError, httpx.InvalidURL) as error:
+        ) as response:
+            if not response.is_success:
+                return None, f"HTTP {response.status_code}"
+            for chunk in response.iter_bytes():
+                body += chunk
+                if time.monotonic() > deadline:
+                    return None, "timeout"
+    # A header that is not ASCII, such as a mistyped key, is a UnicodeEncodeError.
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as error:
         return None, type(error).__name__  # its text can hold the key, from a header or the URL
-    if not response.is_success:
-        return None, f"HTTP {response.status_code}"
-    text = response.text
+    return body.decode(response.encoding or "utf-8", errors="replace"), None
+
+
+def _storable(answer: dict, api_key: str | None) -> dict:
+    """The answer without the key, if the provider echoed it. ValueError if it is not JSON."""
+    text = json.dumps(answer, allow_nan=False)
+    key = (api_key or "").strip()
     # A shorter key is a placeholder such as "ollama", which an answer may contain by chance.
-    if provider.api_key and len(provider.api_key) >= 8:
-        text = text.replace(provider.api_key, "[REDACTED]")
-    return text, None
+    if len(key) >= 8:
+        text = text.replace(json.dumps(key)[1:-1], "[REDACTED]")
+    return json.loads(text)
 
 
 def _usage(provider: ModelProvider, text: str | None) -> dict[str, Any]:
