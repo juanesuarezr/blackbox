@@ -45,8 +45,8 @@ rules:
 """
 
 
-def status_error(status):
-    request = httpx.Request("POST", "http://provider/payments")
+def status_error(status, method="POST"):
+    request = httpx.Request(method, "http://provider/payments")
     return httpx.HTTPStatusError(
         f"HTTP {status}", request=request, response=httpx.Response(status, request=request)
     )
@@ -369,6 +369,42 @@ def test_refused_redirect_after_a_charge_is_not_a_refused_payment(ex, refused_ur
 
     def pay(args, key):
         httpx.post(url, json=args, follow_redirects=True, trust_env=False).raise_for_status()
+
+    executor = ex.run()
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/payments"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with pytest.raises(RunPaused):
+            executor.call(ToolSpec("pay", pay, "write", key=lambda a: "po:1"), PO, 0)
+        server.shutdown()
+    assert len(charges) == 1
+    assert ex.types(executor)[-2:] == ["call_unknown", "approval_requested"]
+    assert ex.op().status == OpStatus.NEEDS_HUMAN
+
+
+@pytest.mark.parametrize("status", [404, 429])
+def test_failed_receipt_after_a_charge_is_not_a_failed_payment(ex, status):
+    charges = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            charges.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.reply(201)
+
+        def do_GET(self):
+            self.reply(status)
+
+        def reply(self, status):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    def pay(args, key):
+        httpx.post(url, json=args, trust_env=False).raise_for_status()
+        return httpx.get(f"{url}/receipt", trust_env=False).raise_for_status().json()
 
     executor = ex.run()
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -838,7 +874,7 @@ def test_read_is_journaled_and_retried(ex):
     assert provider.sent == [None] * 3 and ex.op() is None
 
 
-@pytest.mark.parametrize("error,calls", [(TIMEOUT, 5), (status_error(404), 1)])
+@pytest.mark.parametrize("error,calls", [(TIMEOUT, 5), (status_error(404, "GET"), 1)])
 def test_failed_read_raises_the_same_on_replay(ex, error, calls):
     provider, executor = Provider(*[error] * 5), ex.run()
     tool = provider.tool(effect="read")

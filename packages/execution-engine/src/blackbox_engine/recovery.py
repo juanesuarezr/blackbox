@@ -14,10 +14,15 @@ from .types import OpStatus, OpView
 class ToolSpec:
     """A tool and the capabilities of its provider.
 
-    `fn` is called as fn(args, idempotency_key); the key is None for a read. A write must send
-    one request: its error is taken to describe the whole call. `lookup` receives the same
-    idempotency key and returns the result, or None if the provider has no such operation; it
-    must raise if it cannot tell.
+    `fn` is called as fn(args, idempotency_key); the key is None for a read. `lookup` receives
+    the same idempotency key and returns the result, or None if the provider has no such
+    operation; it must raise if it cannot tell.
+
+    A write must send one request, because its error is taken to describe the whole call. A
+    failed GET or HEAD is never taken for the write, nor is a request that httpx redirected.
+    But if the function sends two requests that write, and the second is refused or gets a 4xx,
+    the call counts as failed although the first had its effect, and a retry repeats it. Make
+    them two tools. The same happens if it raises such an error for any other reason.
 
     An idempotency key is reused until `key_retention` after the first send. Declare less than
     the provider keeps it: the margin must cover the longest delay with which a request can
@@ -39,11 +44,17 @@ class ToolSpec:
     redact: frozenset[str] = frozenset()
 
 
-def classify_error(e: Exception) -> Literal["not_sent", "rejected", "throttled", "unknown"]:
+QUERIES = ("GET", "HEAD")  # methods that are not the write itself
+
+
+def classify_error(
+    e: Exception, write: bool = True
+) -> Literal["not_sent", "rejected", "throttled", "unknown"]:
     """What the error proves about the effect. Anything not recognized is unknown.
 
     It only sees the request that failed. If the function sent others before, by itself or in a
-    custom httpx auth flow, "not_sent" and "rejected" say nothing about them.
+    custom httpx auth flow, only "unknown" says something about them. So in a write, a failed
+    query is unknown: it may ask for the receipt of what an earlier request did.
     """
     # An httpx error can only exist if httpx is loaded, so the engine need not depend on it.
     httpx = sys.modules.get("httpx")
@@ -53,6 +64,8 @@ def classify_error(e: Exception) -> Literal["not_sent", "rejected", "throttled",
         return "not_sent" if _is_first_request(e, httpx) else "unknown"
     # After a redirect, the status says nothing about the request that was redirected.
     if isinstance(e, httpx.HTTPStatusError) and not e.response.history:
+        if write and e.request.method in QUERIES:
+            return "unknown"
         status = e.response.status_code
         if status == 429:
             return "throttled"
@@ -71,7 +84,7 @@ def _is_first_request(e: Exception, httpx: Any) -> bool:
         e.request.content
     except (RuntimeError, httpx.RequestNotRead):  # no request attached, or body not loaded
         return False
-    return e.request.method != "GET"
+    return e.request.method not in QUERIES
 
 
 def settled(spec: ToolSpec, op: OpView, looked_up_at: datetime | None) -> bool:

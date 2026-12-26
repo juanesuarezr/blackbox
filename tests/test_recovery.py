@@ -52,8 +52,8 @@ def test_decide(capabilities, operation, now, looked_up_at, expected):
     assert decide(spec, operation, at(now), looked_up_at) == expected
 
 
-def http_error(status, history=()):
-    request = httpx.Request("POST", "http://provider/payments")
+def http_error(status, history=(), method="POST"):
+    request = httpx.Request(method, "http://provider/payments")
     response = httpx.Response(status, request=request, history=list(history))
     return httpx.HTTPStatusError("error", request=request, response=response)
 
@@ -77,3 +77,11 @@ def http_error(status, history=()):
 )
 def test_classify_error(error, expected):
     assert classify_error(error) == expected
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("status,in_a_read", [(404, "rejected"), (429, "throttled")])
+def test_failed_query_proves_nothing_about_a_write(method, status, in_a_read):
+    error = http_error(status, method=method)
+    assert classify_error(error) == "unknown"
+    assert classify_error(error, write=False) == in_a_read

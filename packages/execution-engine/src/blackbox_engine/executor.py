@@ -268,7 +268,8 @@ class Executor:
             try:
                 result = call.spec.fn(copy.deepcopy(call.args), None)
             except Exception as error:
-                if classify_error(error) == "rejected" or attempt == self._max_attempts:
+                rejected = classify_error(error, write=False) == "rejected"
+                if rejected or attempt == self._max_attempts:
                     self.record(call, "call_failed", error=call.describe(error))
                     return
                 time.sleep(_backoff(attempt))
