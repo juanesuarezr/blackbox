@@ -32,6 +32,8 @@ class ModelProvider:
     `timeout`, in seconds, limits each network wait and is also the deadline to receive the
     whole answer. The deadline is checked when data arrives, so a stall just before it can take
     up to twice as long. Response headers that arrive byte by byte are not covered.
+
+    `headers` go with every request. Put the secret in `api_key`: only that one is redacted.
     """
 
     name: str
@@ -41,6 +43,7 @@ class ModelProvider:
     usd_per_1m_input: Decimal = Decimal(0)
     usd_per_1m_output: Decimal = Decimal(0)
     timeout: float = 30
+    headers: dict[str, str] = field(default_factory=dict, repr=False, hash=False)
 
 
 def complete(
@@ -95,7 +98,9 @@ def complete(
 
 def _request(provider: ModelProvider, messages: list[dict]) -> tuple[str | None, str | None]:
     """The body of a successful response, or None and why there is none."""
-    headers = {"Authorization": f"Bearer {provider.api_key}"} if provider.api_key else {}
+    headers = dict(provider.headers)
+    if provider.api_key:
+        headers["Authorization"] = f"Bearer {provider.api_key}"
     deadline = time.monotonic() + provider.timeout
     body = bytearray()
     try:

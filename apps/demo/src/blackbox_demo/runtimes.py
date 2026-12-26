@@ -1,0 +1,265 @@
+"""Three ways to run the same agent: with nothing, with checkpoints and with BLACKBOX.
+
+All of them send the same requests through the same functions of Api, with the same timeout and
+a new connection each time, as Blackbox.model() does. They differ only in what they remember,
+retry and look up:
+
+direct      Nothing. Any error ends the process.
+checkpoint  What a competent engineer would write. The result of each step is saved in Postgres
+            under its number and reused after a restart. Transport errors, 5xx and lost database
+            connections are retried 3 times. Writes carry a stable idempotency key from the
+            order. If the main model fails, it asks the fallback at once. It never asks the provider
+            whether a payment exists.
+blackbox    The SDK, with the capabilities each payment provider really has.
+"""
+
+import json
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote
+
+import httpx
+import psycopg
+from psycopg import sql
+from psycopg.types.json import Json
+
+from blackbox import Blackbox, ModelProvider, RunResult
+
+from .agent import STEPS, purchase_agent
+
+Variant = Literal["direct", "checkpoint", "blackbox"]
+Mode = Literal["idempotent", "queryable", "opaque"]
+
+POLICY = Path(__file__).with_name("policy.yaml")
+MODEL_PROVIDERS = ("primary", "fallback")
+MODEL = "scripted-deterministic"
+
+
+@dataclass(frozen=True)
+class Settings:
+    """`client_timeout` limits each network wait, for every variant.
+
+    `settles_within` counts from just before the send. A payment can take one client_timeout to
+    connect and another to answer, so 2 * 0.5 s; on localhost connecting takes no time, which
+    leaves half as margin. It stays below the 2 s late arrival of the fault plans on purpose:
+    that request breaks the promise that settles_within makes.
+    """
+
+    proxy_url: str
+    dsn: str
+    schema: str = "blackbox"
+    client_timeout: float = 0.5
+    settles_within: float = 1.0
+    lease_ttl: float = 1.0
+
+
+class Api:
+    """The business tools over HTTP. Each function sends one request."""
+
+    def __init__(self, mode: Mode, token: str, settings: Settings):
+        self.settings = settings
+        self.headers = {"X-Run-Token": token, "X-Worker-Pid": str(os.getpid())}
+        self._payments = f"/{mode}/payments"
+
+    def request(self, method: str, path: str, key: str | None = None, **options) -> Any:
+        response = httpx.request(
+            method,
+            self.settings.proxy_url + path,
+            headers=self.headers | ({"Idempotency-Key": key} if key else {}),
+            timeout=self.settings.client_timeout,
+            **options,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def check_inventory(self, sku: str) -> dict:
+        return self.request("GET", f"/inventory/{quote(sku, safe='')}")
+
+    def get_quotes(self, sku: str, qty: int) -> dict:
+        return self.request("GET", "/quotes", params={"sku": sku, "qty": qty})
+
+    def pay_supplier(
+        self, po_id: str, supplier_id: str, amount_usd: int, *, idempotency_key: str | None = None
+    ) -> dict:
+        body = {"po_id": po_id, "supplier_id": supplier_id, "amount_usd": amount_usd}
+        return self.request("POST", self._payments, idempotency_key, json=body)
+
+    def update_erp(
+        self,
+        po_id: str,
+        supplier_id: str,
+        amount_usd: int,
+        sku: str,
+        qty: int,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict:
+        body = {"po_id": po_id, "supplier_id": supplier_id, "amount_usd": amount_usd}
+        body |= {"sku": sku, "qty": qty}
+        return self.request("POST", "/erp/orders", idempotency_key, json=body)
+
+    def send_confirmation(
+        self, po_id: str, supplier_id: str, amount_usd: int, *, idempotency_key: str | None = None
+    ) -> dict:
+        body = {"po_id": po_id, "supplier_id": supplier_id, "amount_usd": amount_usd}
+        return self.request("POST", "/emails", idempotency_key, json=body)
+
+    def find_payment(self, key: str) -> dict | None:
+        try:
+            return self.request("GET", self._payments, params={"reference": key})
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                return None
+            raise
+
+    def ask(self, provider: str, messages: list[dict]) -> dict:
+        """The request that Blackbox.model() sends."""
+        body = {
+            "model": MODEL,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+        }
+        reply = self.request("POST", f"/models/{provider}/v1/chat/completions", json=body)
+        return json.loads(reply["choices"][0]["message"]["content"])
+
+
+class DirectRuntime:
+    def __init__(self, api: Api):
+        self._api = api
+
+    def tool(self, name: str, args: dict) -> Any:
+        return getattr(self._api, name)(**args)
+
+    def model(self, messages: list[dict], validate: Callable[[dict], dict]) -> dict:
+        return validate(self._api.ask(MODEL_PROVIDERS[0], messages))
+
+    def step(self, name: str, fn: Callable[[], Any]) -> Any:
+        return fn()
+
+
+class CheckpointRuntime:
+    def __init__(self, api: Api, token: str):
+        self._api, self._token = api, token
+        self._conn: psycopg.Connection | None = None
+        self._table = sql.Identifier(api.settings.schema, "checkpoints")
+        self._step = 0
+        query = sql.SQL("SELECT step, result FROM {} WHERE token = %s").format(self._table)
+        self._saved = _retry(lambda: dict(self._execute(query, [token]).fetchall()))
+
+    @staticmethod
+    def migrate(settings: Settings) -> None:
+        table = sql.Identifier(settings.schema, "checkpoints")
+        with psycopg.connect(settings.dsn) as conn:
+            conn.execute(
+                sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(settings.schema))
+            )
+            conn.execute(
+                sql.SQL(
+                    "CREATE TABLE IF NOT EXISTS {} (token text, step integer, result json,"
+                    " PRIMARY KEY (token, step))"
+                ).format(table)
+            )
+
+    def tool(self, name: str, args: dict) -> Any:
+        # The three writes are the tools that take the order's id.
+        key = {"idempotency_key": f"po:{args['po_id']}"} if "po_id" in args else {}
+        return self._once(lambda: _retry(lambda: getattr(self._api, name)(**args, **key)))
+
+    def model(self, messages: list[dict], validate: Callable[[dict], dict]) -> dict:
+        def ask() -> dict:
+            for provider in MODEL_PROVIDERS:
+                try:
+                    return validate(self._api.ask(provider, messages))
+                except Exception as error:
+                    failure = error
+            raise failure
+
+        return self._once(lambda: _retry(ask))  # the fallback first, then the pauses
+
+    def step(self, name: str, fn: Callable[[], Any]) -> Any:
+        return self._once(fn)
+
+    def _once(self, perform: Callable[[], Any]) -> Any:
+        step = self._step
+        self._step += 1
+        if step not in self._saved:
+            result = perform()
+            query = sql.SQL("INSERT INTO {} VALUES (%s, %s, %s) ON CONFLICT DO NOTHING")
+            values = [self._token, step, Json(result)]
+            _retry(lambda: self._execute(query.format(self._table), values))
+            self._saved[step] = result
+        return self._saved[step]
+
+    def _execute(self, query: sql.Composed, values: list) -> psycopg.Cursor:
+        if self._conn is None or self._conn.closed:
+            self._conn = psycopg.connect(self._api.settings.dsn, autocommit=True, connect_timeout=5)
+        try:
+            return self._conn.execute(query, values)
+        except psycopg.OperationalError:
+            self._conn.close()
+            raise
+
+
+def _retry(fn: Callable[[], Any]) -> Any:
+    """One try and 3 retries, with the same pauses as BLACKBOX."""
+    for pause in (0.2, 0.4, 0.8, None):
+        try:
+            return fn()
+        except (httpx.TransportError, httpx.HTTPStatusError, psycopg.OperationalError) as error:
+            rejected = isinstance(error, httpx.HTTPStatusError) and error.response.status_code < 500
+            if rejected or pause is None:
+                raise
+            time.sleep(pause)
+
+
+class BlackboxRuntime:
+    def __init__(self, api: Api, mode: Mode):
+        settings = api.settings
+        self._bb = bb = Blackbox(settings.dsn, POLICY, settings.lease_ttl, settings.schema)
+        # An opaque provider offers neither, so BLACKBOX must not be told otherwise.
+        payment = {} if mode == "opaque" else {
+            "lookup": api.find_payment,
+            "settles_within": settings.settles_within,
+        }
+        by_order = {"effect": "write", "key": lambda args: f"po:{args['po_id']}"}
+        declared = {
+            "check_inventory": {"effect": "read"},
+            "get_quotes": {"effect": "read"},
+            "pay_supplier": by_order
+            | payment
+            | {"idempotent": mode == "idempotent", "spend": lambda args: args["amount_usd"]},
+            "update_erp": by_order | {"idempotent": True},
+            "send_confirmation": by_order | {"idempotent": True},
+        }
+        self._tools = {name: bb.tool(**declared[name])(getattr(api, name)) for name in STEPS}
+        self._providers = [
+            ModelProvider(
+                name,
+                f"{settings.proxy_url}/models/{name}/v1",
+                MODEL,
+                timeout=settings.client_timeout,
+                headers=api.headers,
+            )
+            for name in MODEL_PROVIDERS
+        ]
+
+    def start(self, order: dict, token: str) -> RunResult:
+        @self._bb.agent
+        def purchase(order: dict) -> dict:
+            return purchase_agent(order, self)
+
+        return self._bb.start(purchase, order, run_id=token)
+
+    def tool(self, name: str, args: dict) -> Any:
+        return self._tools[name](**args)
+
+    def model(self, messages: list[dict], validate: Callable[[dict], dict]) -> dict:
+        return self._bb.model(self._providers, messages, validate)
+
+    def step(self, name: str, fn: Callable[[], Any]) -> Any:
+        return self._bb.step(name, fn)

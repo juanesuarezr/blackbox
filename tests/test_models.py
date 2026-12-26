@@ -296,6 +296,13 @@ def test_api_key_echoed_in_a_valid_answer_is_redacted(bb, run, server):
     assert run(lambda: ask(bb, first)) == Answer(tool="[REDACTED]")
 
 
+def test_provider_headers_are_sent_with_the_api_key(bb, run, server):
+    provider = server.provider("a", api_key=SECRET, headers={"X-Run-Token": "t"})
+    run(lambda: bb.model([provider], MESSAGES, dict))
+    sent = server.requests[0][2]
+    assert (sent["X-Run-Token"], sent["Authorization"]) == ("t", f"Bearer {SECRET}")
+
+
 def test_changed_messages_are_nondeterministic_but_changed_providers_are_not(
     bb, server, dsn, schema
 ):

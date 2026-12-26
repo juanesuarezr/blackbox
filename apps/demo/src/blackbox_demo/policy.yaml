@@ -1,0 +1,38 @@
+# Tool names are those of agent.STEPS, plus "model" for the model calls.
+rules:
+  - name: positive-payment
+    tool: pay_supplier
+    field: args.amount_usd
+    op: lte
+    value: 0
+    effect: deny
+  - name: known-supplier
+    tool: pay_supplier
+    field: args.supplier_id
+    op: not_in
+    value: [acme, globex, initech]
+    effect: deny
+  - name: payment-maximum
+    tool: pay_supplier
+    field: args.amount_usd
+    op: gt
+    value: 50000
+    effect: deny
+  - name: run-spend-maximum
+    tool: pay_supplier
+    field: run.spend_usd
+    op: gt
+    value: 50000
+    effect: deny
+  - name: large-payment
+    tool: pay_supplier
+    field: args.amount_usd
+    op: gt
+    value: 15000
+    effect: require_approval
+  - name: model-budget
+    tool: model
+    field: run.model_cost_usd
+    op: gt
+    value: 1
+    effect: deny
