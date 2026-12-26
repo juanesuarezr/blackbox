@@ -239,6 +239,28 @@ def test_cost_limit_denies_the_next_call(bb, run, server):
     assert len(server.requests) == 2
 
 
+def test_cost_limit_is_checked_again_after_a_crash(bb, server, dsn, schema):
+    first = server.provider("a", "bad", "bad", usd_per_1m_input=Decimal(600), usd_per_1m_output=0)
+
+    def dies(answer):
+        if "tool" in answer:
+            raise KeyboardInterrupt  # the process dies before the fallback's answer is saved
+        raise ValueError
+
+    @bb.agent
+    def agent(order):
+        ask(bb, first, server.provider("b"), validate=dies)
+
+    with pytest.raises(KeyboardInterrupt):
+        bb.start(agent, {}, "r")
+    assert server.names() == ["a", "a", "b"]
+    with psycopg.connect(dsn, options=f"-c search_path={schema}") as conn:
+        conn.execute("UPDATE runs SET lease_expires_at = now()")
+    assert bb.resume("r").status == "FAILED"
+    assert "budget" in bb._store.get_run("r").error
+    assert len(server.requests) == 3
+
+
 def test_validator_cannot_change_the_stored_answer(bb, run, server):
     first = server.provider("a")
     assert run(lambda: ask(bb, first, validate=lambda answer: answer.pop("tool"))) == "pay"

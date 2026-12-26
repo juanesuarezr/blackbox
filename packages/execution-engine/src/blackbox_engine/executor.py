@@ -226,7 +226,8 @@ class Executor:
         """Why the call may not be sent, or None if it may."""
         if self._policy is None:
             return None
-        if "policy_decided" not in call.recorded:
+        # A model call interrupted during its fallback has already spent money: decide again.
+        if "policy_decided" not in call.recorded or "model_fallback" in call.recorded:
             others = (v for k, v in self._spend.items() if k != (call.spec.name, call.key))
             decision = self._policy.evaluate(
                 Action(

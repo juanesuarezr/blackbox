@@ -31,8 +31,9 @@ SCENARIOS = {
     " (rivals_together) or 0.3 s apart (rivals_apart). Or one run whose worker freezes for 1.5, 2 or"
     " 2.5 s while it pays, and a second supervisor starts a replacement for it: the payment takes"
     " effect before the freeze (frozen_after_payment), or was sent but only takes effect when the"
-    " freeze ends, and the worker wakes up to a timeout (frozen_before_payment). A quarter of the runs each. Each request takes 100 ms"
-    " more, as a remote API would.",
+    " freeze ends, and the worker wakes up to a timeout on macOS or to the answer on Linux"
+    " (frozen_before_payment). A quarter of the runs each. Each request takes 100 ms more, as a"
+    " remote API would.",
     "model_down": "The main model answers 503 to everything.",
     "partial_failure": "The ERP answers 503 to its first 1, 2, 3 or 4 requests, after the payment.",
     "unknown_outcome": "Four fifths of the runs (lost_response): the payment takes effect and the"

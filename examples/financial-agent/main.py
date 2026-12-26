@@ -3,7 +3,7 @@
 Without BLACKBOX the agent cannot know whether it paid. Here it pays exactly one time, because
 the provider ignores a repeated idempotency key and BLACKBOX always resends the same one.
 
-    docker compose up -d --wait
+    docker compose up -d --wait postgres
     uv run python examples/financial-agent/main.py
 """
 

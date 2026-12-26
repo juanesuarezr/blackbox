@@ -92,7 +92,7 @@ source = { editable = "apps/dashboard/server" }
 dependencies = [
     { name = "blackbox-engine" },
     { name = "fastapi" },
-    { name = "httpx" },
+    { name = "pydantic" },
     { name = "uvicorn" },
 ]
 
@@ -100,7 +100,7 @@ dependencies = [
 requires-dist = [
     { name = "blackbox-engine", editable = "packages/execution-engine" },
     { name = "fastapi", specifier = ">=0.115" },
-    { name = "httpx", specifier = ">=0.27" },
+    { name = "pydantic", specifier = ">=2" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 
@@ -111,10 +111,12 @@ source = { editable = "apps/demo" }
 dependencies = [
     { name = "blackbox" },
     { name = "blackbox-dashboard" },
+    { name = "blackbox-engine" },
     { name = "blackbox-faults" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pydantic" },
     { name = "uvicorn" },
 ]
 
@@ -122,10 +124,12 @@ dependencies = [
 requires-dist = [
     { name = "blackbox", editable = "packages/sdk-python" },
     { name = "blackbox-dashboard", editable = "apps/dashboard/server" },
+    { name = "blackbox-engine", editable = "packages/execution-engine" },
     { name = "blackbox-faults", editable = "packages/fault-injection" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3,<4" },
+    { name = "pydantic", specifier = ">=2" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 

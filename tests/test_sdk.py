@@ -687,7 +687,7 @@ def test_runs_cannot_be_nested(bb, db):
 
 @pytest.mark.parametrize("outage", [False, True])
 def test_long_call_keeps_lease_alive(make, db, monkeypatch, outage):
-    bb = make(lease_ttl=0.6)
+    bb = make(lease_ttl=1.2)
     if outage:
         heartbeat, failures = Store.heartbeat, iter([StoreUnavailable("down")])
 
@@ -701,7 +701,7 @@ def test_long_call_keeps_lease_alive(make, db, monkeypatch, outage):
 
     @bb.tool(effect="write", **KEY)
     def pay(po):
-        for _ in range(15):
+        for _ in range(25):
             time.sleep(0.1)
             stolen.append(db.store.claim("thief", 30))
         return "paid"
