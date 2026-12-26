@@ -1,5 +1,7 @@
 # BLACKBOX
 
+[Español](README.es.md)
+
 **Your agent paid a supplier $10,000 and died before the confirmation arrived. Should it pay again?**
 
 If it does, you may pay twice. If it does not, the supplier may never be paid. The restarted agent
@@ -9,13 +11,22 @@ BLACKBOX is a Python library for that moment. It saves what the agent is about t
 it. After a crash it finds out what happened, in the way your provider allows, and only then goes on.
 If it cannot find out, it stops and asks a person.
 
+**In plain words**, it is a notebook. The agent writes "I am about to pay" before it pays, and "paid" after.
+If it finds the first note without the second, it does not guess. What it does next depends on who it paid:
+
+- **Idempotent** provider: it recognizes a repeated request, so BLACKBOX safely sends it again.
+- **Queryable** provider: it can say whether a payment exists, so BLACKBOX asks before it sends again.
+- **Opaque** provider: it can do neither, so BLACKBOX stops and asks a person.
+
 > **Status: an early core, not production-ready.** Version 0.1.0. It has no authentication, no
 > `async` support and no SDK for other languages. It is not on PyPI.
 
 ## See it
 
-With Docker, from a clone of this repository:
+You need Git and Docker, running:
 
+    git clone https://github.com/juanesuarezr/blackbox.git
+    cd blackbox
     docker compose up
 
 Open <http://127.0.0.1:8080> and press **Start**. The first build takes a few minutes.
@@ -34,6 +45,10 @@ has it, and otherwise a script; the page says which.
 ## Add it to an agent
 
 It is not on PyPI, so for now try it inside a clone, with its Postgres running: see [Development](#development).
+To run something now, use the examples: [one agent](examples/financial-agent/main.py) and
+[two that compete for one order](examples/multi-agent/main.py).
+
+The code below shows the shape. `bank.example` is not a real bank: put your provider there.
 
 ```python
 import httpx
@@ -66,9 +81,7 @@ bb.start(purchase_agent, {"po_id": "PO-1", "amount_usd": 10_000}, run_id="PO-1")
   `@bb.tool(effect="read")`, call models with `bb.model()`, and get the time or random values with
   `bb.step()`.
 
-A YAML [policy](docs/architecture.md#policies) can also deny a call or ask a person first. Runnable
-examples: [one agent](examples/financial-agent/main.py) and
-[two that compete for one order](examples/multi-agent/main.py).
+A YAML [policy](docs/architecture.md#policies) can also deny a call or ask a person first.
 
 ## How it works
 
