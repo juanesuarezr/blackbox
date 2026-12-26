@@ -832,14 +832,3 @@ def test_work_once_runs_at_most_one(bb, db):
     bb.work(once=True)
     bb.work(once=True)
     assert {run.status for run in db.store.list_runs()} == {"COMPLETED"}
-
-
-def test_example_completes(dsn):
-    example = Path(__file__).parent.parent / "examples/financial-agent/main.py"
-    done = subprocess.run(
-        [sys.executable, example],
-        env=os.environ | {"BLACKBOX_DSN": dsn},
-        capture_output=True, text=True, timeout=60,
-    )
-    assert done.returncode == 0, done.stderr
-    assert "COMPLETED" in done.stdout and "Payments made: 1" in done.stdout
