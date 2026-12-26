@@ -35,6 +35,7 @@ for line in sys.stdin:
 """
 
 Effect = namedtuple("Effect", "method target headers body at")
+JSON = {"Content-Type": "application/json"}
 CUT = {"RemoteProtocolError", "ReadError"}
 
 
@@ -98,7 +99,7 @@ class Env:
 
     def plan(self, *faults, token="run", **options):
         plan = FaultPlan(faults=list(faults), **options)
-        response = self.http.put(f"/_faults/{token}", content=plan.model_dump_json())
+        response = self.http.put(f"/_faults/{token}", content=plan.model_dump_json(), headers=JSON)
         assert response.is_success, response.text
 
     def register(self, pid, token="run"):
@@ -289,6 +290,14 @@ def test_nth_and_times_select_a_window_per_fault(env):
     assert call(env.worker(token="other")).startswith("201 ")  # counts are per token
 
 
+def test_method_limits_a_fault_and_its_count(env):
+    env.plan(Fault(match="pay", method="POST", nth=2, action="error_503"))
+    worker = env.worker()
+    assert call(worker).startswith("201 ")
+    assert env.http.get("/pay", headers={"X-Run-Token": "run"}).status_code == 201
+    assert call(worker).startswith("503 ")
+
+
 def test_first_listed_fault_wins(env):
     env.plan(Fault(match="pay", action="error_503"), Fault(match="p", action="drop_request"))
     assert call(env.worker()).startswith("503 ")
@@ -332,6 +341,61 @@ def test_unsafe_pids_are_rejected(env, pid):
     assert env.register(pid).status_code == 422
 
 
+def test_only_processes_started_under_the_proxy_can_be_registered(env):
+    script = "import subprocess; subprocess.run(['sleep', '30'])"
+    child = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
+    try:
+        grandchild = []
+
+        def find():
+            found = subprocess.run(["pgrep", "-P", str(child.pid)], capture_output=True, text=True)
+            grandchild[:] = found.stdout.split()
+            return grandchild
+
+        wait_until(find)
+        assert env.register(int(grandchild[0])).status_code == 204
+        assert env.register(os.getppid()).status_code == 422  # ours, but not started here
+        child.kill()
+        child.wait()
+        assert env.register(child.pid).status_code == 422
+    finally:
+        os.killpg(child.pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    "headers, status",
+    [
+        ({"Host": "evil.example"}, 400),
+        ({"Host": "evil.example:80", "Origin": "http://evil.example:80"}, 400),
+        ({"Origin": "http://evil.example"}, 403),
+        ({"Origin": "null"}, 403),
+        ({"Origin": "http://127.0.0.1:1"}, 403),
+        ({"Content-Type": "text/plain"}, 415),
+        ({"Content-Type": ""}, 415),
+        ({"Content-Type": "application/json; charset=utf-8"}, 204),
+    ],
+)
+def test_the_control_api_refuses_what_a_web_page_can_send(env, headers, status):
+    worker = env.worker(register=False)
+    body = json.dumps({"pid": worker.pid})
+    plan = FaultPlan(faults=[Fault(match="pay", action="kill_after")]).model_dump_json()
+    assert env.http.post("/_faults/run/pid", content=body, headers=JSON | headers).status_code == status
+    assert env.http.put("/_faults/run", content=plan, headers=JSON | headers).status_code == status
+    own = {"Origin": env.url, "Host": env.url.removeprefix("http://")}
+    assert env.http.get("/_faults/run/log", headers=own).status_code == 200
+    if status != 204:
+        assert call(worker).startswith("201 ")  # no plan, no pid
+
+
+def test_the_log_is_not_readable_through_a_rebound_name(env):
+    assert env.http.get("/_faults/run/log", headers={"Host": "evil.example"}).status_code == 400
+
+
+def test_forwarded_requests_may_have_any_host_origin_and_type(env):
+    headers = {"Host": "a.example", "Origin": "http://b.example", "Content-Type": "text/plain"}
+    assert env.http.post("/pay", content=b"x", headers=headers).status_code == 201
+
+
 @pytest.mark.parametrize("reaped", [True, False])
 @pytest.mark.parametrize("action", ["kill_before", "kill_after", "stop_after", "clear_context"])
 def test_a_pid_that_already_exited_does_not_break_the_proxy(env, action, reaped):
@@ -341,7 +405,8 @@ def test_a_pid_that_already_exited_does_not_break_the_proxy(env, action, reaped)
         gone.wait()
     else:
         wait_until(lambda: state(gone) == "Z")
-    env.plan(Fault(match="pay", action=action))
+    delay_s = 0.1 if action == "stop_after" else 0
+    env.plan(Fault(match="pay", action=action, delay_s=delay_s))
     worker = env.worker(register=False, pid=gone.pid)
     outcome = call(worker)
     assert outcome in CUT if "kill" in action else outcome == "201 upstream-1 False"
@@ -464,6 +529,7 @@ def test_log(env):
         "fault": "drop_response",
         "pid": worker.pid,
         "signalled": False,
+        "upstream_failed": False,
     }
     assert (served["status"], served["fault"]) == (201, None)
     assert env.log("unknown") == []
@@ -480,8 +546,35 @@ def test_an_unreachable_upstream_is_a_transport_error():
             assert call(worker) in CUT
             assert worker.poll() is None
             assert env.log()[0]["fault"] == "kill_after" and not env.log()[0]["signalled"]
+            assert env.log()[0]["upstream_failed"]
         finally:
             env.close()
+
+
+def test_a_duplicate_that_never_arrived_is_marked():
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        port = sock.getsockname()[1]
+
+        def serve_one_request():
+            conn, _ = sock.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            conn, _ = sock.accept()
+            conn.close()
+
+        thread = threading.Thread(target=serve_one_request)
+        thread.start()
+        with proxy_server(f"http://127.0.0.1:{port}") as url:
+            env = Env(url, [])
+            try:
+                env.plan(Fault(match="pay", action="duplicate_request"))
+                response = env.http.post("/pay", headers={"X-Run-Token": "run"})
+                assert (response.status_code, response.text) == (200, "ok")
+                assert env.log()[0]["upstream_failed"]
+            finally:
+                env.close()
+                thread.join(5)
 
 
 @pytest.mark.parametrize(
@@ -495,6 +588,10 @@ def test_an_unreachable_upstream_is_a_transport_error():
         {"action": "delay_request", "delay_s": float("nan")},
         {"action": "delay_request", "delay_s": float("inf")},
         {"action": "drop_response", "delay_s": 1},
+        {"action": "delay_request"},
+        {"action": "delay_response"},
+        {"action": "stop_after", "delay_s": 0},
+        {"method": "post"},
         {"dealy_s": 1},
     ],
 )
@@ -506,5 +603,5 @@ def test_invalid_faults_are_rejected(bad):
 def test_an_invalid_plan_is_a_422_and_keeps_the_old_one(env):
     env.plan(Fault(match="pay", action="error_503"))
     for content in (json.dumps({"faults": [{"match": "("}]}), "{", ""):
-        assert env.http.put("/_faults/run", content=content).status_code == 422
+        assert env.http.put("/_faults/run", content=content, headers=JSON).status_code == 422
     assert call(env.worker()).startswith("503 ")

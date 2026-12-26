@@ -17,6 +17,7 @@ CONFIG = "BLACKBOX_DEMO_WORKER"  # environment variable; the DSN in it must not 
 DONE = 0
 FAILED = 1  # also what Python returns for an unhandled exception
 NEEDS_HUMAN = 10
+NONDETERMINISTIC = 11  # the replay did not match the journal: a defect, and final
 TRY_LATER = 75  # nothing failed here: another worker holds the run, or Postgres is away
 
 EXIT_CODES = {
@@ -24,7 +25,7 @@ EXIT_CODES = {
     RunStatus.FAILED: FAILED,
     RunStatus.WAITING_APPROVAL: NEEDS_HUMAN,
     RunStatus.NEEDS_HUMAN: NEEDS_HUMAN,
-    RunStatus.NONDETERMINISTIC: NEEDS_HUMAN,
+    RunStatus.NONDETERMINISTIC: NONDETERMINISTIC,
     RunStatus.PENDING: TRY_LATER,
     RunStatus.RUNNING: TRY_LATER,
     RunStatus.WAITING_OPERATION: TRY_LATER,
@@ -36,7 +37,11 @@ def work(variant: str, mode: str, order: dict, token: str, settings: Settings) -
     try:
         if variant == "blackbox":
             return EXIT_CODES[BlackboxRuntime(api, mode).start(order, token).status]
-        runtime = CheckpointRuntime(api, token) if variant == "checkpoint" else DirectRuntime(api)
+        if variant == "direct":
+            runtime = DirectRuntime(api)
+        else:
+            can_look_up = variant == "checkpoint_lookup" and mode != "opaque"
+            runtime = CheckpointRuntime(api, token, can_look_up)
         purchase_agent(order, runtime)
         return DONE
     except (StoreUnavailable, psycopg.OperationalError) as error:

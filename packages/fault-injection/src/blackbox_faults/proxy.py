@@ -8,17 +8,21 @@ Control API:
 Clients send X-Run-Token, and X-Worker-Pid to say which registered worker is asking. Without a
 registered pid a kill, stop or clear fault signals nobody; the rest of the fault still applies.
 
-`match` ignores the HTTP method, so status lookups on a path count like the action itself.
-Agent variants make different numbers of lookups and retries, so nth > 1 or times > 1 on
-payments hits each variant at a different point: do not compare variants with such a plan.
+Without a `method`, a fault also hits and counts the status lookups on its path. Agent variants
+make different numbers of lookups and retries, so give payment faults method="POST", and do not
+compare variants with nth > 1 or times > 1 on payments.
 
 In the log:
     status       what the client was sent; null if the connection was cut or it had already left
     signalled    whether a signal reached a live worker; false on a kill, stop or clear fault
                  means the planned fault did not happen (upstream down, worker gone, no valid pid)
+    upstream_failed  whether the upstream broke a forwarded request, including the second copy of
+                 duplicate_request: what the fault was meant to do may not have happened
     duration_ms  null while in progress, including a late delivery or a freeze
 
-Run it with uvicorn, on the same host and user as the workers it signals.
+Run it with uvicorn in the process that starts the workers: only its descendants can be
+registered. The control API has no authentication, so it refuses what a web page could send: a
+Host that is not local, an Origin that is not its own, or a body that is not declared as JSON.
 """
 
 import asyncio
@@ -26,6 +30,7 @@ import logging
 import os
 import re
 import signal
+import subprocess
 import time
 from collections import defaultdict
 from contextlib import suppress
@@ -35,6 +40,8 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
+from starlette.middleware import Middleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -79,10 +86,10 @@ class Run:
         self.plan = plan
         self.seen = [0] * len(plan.faults)
 
-    def next_fault(self, path: str) -> Fault | None:
+    def next_fault(self, method: str, path: str) -> Fault | None:
         fired = None
         for index, fault in enumerate(self.plan.faults):
-            if re.search(fault.match, path):
+            if fault.method in (None, method) and re.search(fault.match, path):
                 self.seen[index] += 1
                 if fired is None and fault.nth <= self.seen[index] < fault.nth + fault.times:
                     fired = fault
@@ -100,6 +107,23 @@ class Run:
         if not delivered or signum == signal.SIGKILL:
             self.pids.discard(pid)  # dead: the OS may give this pid to an unrelated process
         return delivered
+
+
+class _NotFromAWebPage:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        app = self.app
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+            if origin is not None and origin.partition("://")[2] != headers["host"]:
+                app = JSONResponse({"detail": "requests from another origin are refused"}, 403)
+            elif scope["method"] in ("PUT", "POST") and media_type != "application/json":
+                app = JSONResponse({"detail": "the content type must be application/json"}, 415)
+        await app(scope, receive, send)
 
 
 def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
@@ -123,6 +147,8 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             worker = Worker.model_validate_json(await request.body())
         except ValidationError as error:
             return _invalid(error)
+        if not await asyncio.to_thread(_is_descendant, worker.pid):
+            return JSONResponse({"detail": "this proxy's process did not start that pid"}, 422)
         runs[request.path_params["token"]].pids.add(worker.pid)
         return Response(status_code=204)
 
@@ -134,7 +160,11 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             Route("/_faults/{token}", put_plan, methods=["PUT"]),
             Route("/_faults/{token}/pid", register_pid, methods=["POST"]),
             Route("/_faults/{token}/log", get_log, methods=["GET"]),
-        ]
+        ],
+        middleware=[
+            Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"]),
+            Middleware(_NotFromAWebPage),
+        ],
     )
 
     async def forward(scope, body: bytes) -> tuple[int, list, bytes]:
@@ -178,6 +208,7 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             "fault": None,
             "pid": pid,
             "signalled": False,
+            "upstream_failed": False,
         }
         run.log.append(entry)
 
@@ -194,7 +225,7 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             body = await _read_body(receive)
             if body is None:
                 return
-            fault = run.next_fault(scope["path"])
+            fault = run.next_fault(scope["method"], scope["path"])
             action, delay_s = (fault.action, fault.delay_s) if fault else (None, 0)
             entry["fault"] = action
 
@@ -218,8 +249,11 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             if action == "kill_before":
                 return
             if action == "duplicate_request":
-                with suppress(httpx.HTTPError):  # the first response is already in hand
+                try:
                     await forward(scope, body)
+                except httpx.HTTPError as error:  # the first response is already in hand
+                    entry["upstream_failed"] = True
+                    logger.warning("%s: the duplicate failed: %r", scope["path"], error)
             elif action == "kill_after":
                 entry["signalled"] = run.signal(pid, signal.SIGKILL)
                 return await _cut(receive, send)
@@ -241,6 +275,7 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
                 entry["signalled"] = run.signal(pid, signal.SIGUSR1)
             await respond(*response)
         except httpx.HTTPError as error:
+            entry["upstream_failed"] = True
             # An upstream that breaks the connection looks like one: no invented 502.
             logger.warning("%s %s: upstream failed: %r", scope["method"], scope["path"], error)
             await _cut(receive, send)
@@ -263,6 +298,21 @@ def _is_zombie(pid: int) -> bool:
         return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
     except FileNotFoundError:  # no /proc on macOS
         return False
+
+
+def _is_descendant(pid: int) -> bool:
+    while pid > 1:
+        if pid == os.getpid():
+            return True
+        try:
+            if Path("/proc/self/stat").exists():  # Linux, where a slim image has no ps
+                pid = int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
+            else:
+                shown = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True)
+                pid = int(shown.stdout or 0)
+        except (FileNotFoundError, ProcessLookupError):  # it ended
+            return False
+    return False
 
 
 def _invalid(error: ValidationError) -> Response:

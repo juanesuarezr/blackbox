@@ -1,15 +1,21 @@
-"""Three ways to run the same agent: with nothing, with checkpoints and with BLACKBOX.
+"""Four ways to run the same agent: with nothing, two kinds of checkpoints and BLACKBOX.
 
 All of them send the same requests through the same functions of Api, with the same timeout and
 a new connection each time, as Blackbox.model() does. They differ only in what they remember,
 retry and look up:
 
 direct      Nothing. Any error ends the process.
-checkpoint  What a competent engineer would write. The result of each step is saved in Postgres
-            under its number and reused after a restart. Transport errors, 5xx and lost database
-            connections are retried 3 times. Writes carry a stable idempotency key from the
-            order. If the main model fails, it asks the fallback at once. It never asks the provider
-            whether a payment exists.
+checkpoint  Saves each result in Postgres once it has it, and reuses it within the same run,
+            also after a restart: tool results under the tool and its arguments, model answers
+            and step() values under their number. Transport errors, 5xx and lost database
+            connections get 5 attempts, with the pauses of BLACKBOX. Writes carry a stable
+            idempotency key from the order. If the main model fails, it asks the fallback at
+            once. It saves no intent before a call, and never asks whether a payment exists.
+checkpoint_lookup
+            The same, but before every attempt to pay, first or repeated, it looks the payment
+            up by its key if the provider can do that. It adopts what it finds and pays
+            otherwise. It has no leases, does not wait for a late payment to show up, and does
+            not coordinate with other runs.
 blackbox    The SDK, with the capabilities each payment provider really has.
 """
 
@@ -31,7 +37,7 @@ from blackbox import Blackbox, ModelProvider, RunResult
 
 from .agent import STEPS, purchase_agent
 
-Variant = Literal["direct", "checkpoint", "blackbox"]
+Variant = Literal["direct", "checkpoint", "checkpoint_lookup", "blackbox"]
 Mode = Literal["idempotent", "queryable", "opaque"]
 
 POLICY = Path(__file__).with_name("policy.yaml")
@@ -143,32 +149,42 @@ class DirectRuntime:
 
 
 class CheckpointRuntime:
-    def __init__(self, api: Api, token: str):
-        self._api, self._token = api, token
+    def __init__(self, api: Api, token: str, can_look_up: bool):
+        self._api, self._token, self._can_look_up = api, token, can_look_up
         self._conn: psycopg.Connection | None = None
-        self._table = sql.Identifier(api.settings.schema, "checkpoints")
-        self._step = 0
-        query = sql.SQL("SELECT step, result FROM {} WHERE token = %s").format(self._table)
+        self._table = sql.Identifier(api.settings.schema, "checkpoint_results")
+        self._number = 0
+        query = sql.SQL("SELECT name, result FROM {} WHERE token = %s").format(self._table)
         self._saved = _retry(lambda: dict(self._execute(query, [token]).fetchall()))
 
     @staticmethod
     def migrate(settings: Settings) -> None:
-        table = sql.Identifier(settings.schema, "checkpoints")
+        table = sql.Identifier(settings.schema, "checkpoint_results")
         with psycopg.connect(settings.dsn) as conn:
+            # The lock of Store.migrate(), because both create the schema.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [settings.schema])
             conn.execute(
                 sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(settings.schema))
             )
             conn.execute(
                 sql.SQL(
-                    "CREATE TABLE IF NOT EXISTS {} (token text, step integer, result json,"
-                    " PRIMARY KEY (token, step))"
+                    "CREATE TABLE IF NOT EXISTS {} (token text, name text, result json,"
+                    " PRIMARY KEY (token, name))"
                 ).format(table)
             )
 
     def tool(self, name: str, args: dict) -> Any:
         # The three writes are the tools that take the order's id.
-        key = {"idempotency_key": f"po:{args['po_id']}"} if "po_id" in args else {}
-        return self._once(lambda: _retry(lambda: getattr(self._api, name)(**args, **key)))
+        key = f"po:{args['po_id']}" if "po_id" in args else None
+
+        def call() -> Any:
+            if name == "pay_supplier" and self._can_look_up:
+                found = self._api.find_payment(key)
+                if found is not None:
+                    return found
+            return getattr(self._api, name)(**args, **({"idempotency_key": key} if key else {}))
+
+        return self._once(json.dumps([name, args], sort_keys=True), lambda: _retry(call))
 
     def model(self, messages: list[dict], validate: Callable[[dict], dict]) -> dict:
         def ask() -> dict:
@@ -179,21 +195,23 @@ class CheckpointRuntime:
                     failure = error
             raise failure
 
-        return self._once(lambda: _retry(ask))  # the fallback first, then the pauses
+        return self._once(self._next(), lambda: _retry(ask))  # the fallback first, then the pauses
 
     def step(self, name: str, fn: Callable[[], Any]) -> Any:
-        return self._once(fn)
+        return self._once(self._next(), fn)
 
-    def _once(self, perform: Callable[[], Any]) -> Any:
-        step = self._step
-        self._step += 1
-        if step not in self._saved:
+    def _next(self) -> str:
+        self._number += 1
+        return str(self._number)
+
+    def _once(self, name: str, perform: Callable[[], Any]) -> Any:
+        if name not in self._saved:
             result = perform()
             query = sql.SQL("INSERT INTO {} VALUES (%s, %s, %s) ON CONFLICT DO NOTHING")
-            values = [self._token, step, Json(result)]
+            values = [self._token, name, Json(result)]
             _retry(lambda: self._execute(query.format(self._table), values))
-            self._saved[step] = result
-        return self._saved[step]
+            self._saved[name] = result
+        return self._saved[name]
 
     def _execute(self, query: sql.Composed, values: list) -> psycopg.Cursor:
         if self._conn is None or self._conn.closed:
@@ -206,8 +224,8 @@ class CheckpointRuntime:
 
 
 def _retry(fn: Callable[[], Any]) -> Any:
-    """One try and 3 retries, with the same pauses as BLACKBOX."""
-    for pause in (0.2, 0.4, 0.8, None):
+    """Five attempts, with the same pauses as BLACKBOX."""
+    for pause in (0.2, 0.4, 0.8, 1.6, None):
         try:
             return fn()
         except (httpx.TransportError, httpx.HTTPStatusError, psycopg.OperationalError) as error:
