@@ -191,3 +191,48 @@ The list is empty if none is alive.
 
 `GET /api/benchmark`: `benchmarks/results/summary.json` as it is (`--benchmark` changes the path),
 or 404 `{"detail": "there are no benchmark results yet"}`.
+
+The dashboard reads this schema. The numbers of this example are invented, to show the format:
+
+```json
+{"schema_version": 1, "generated_at": "2026-01-01T00:00:00+00:00",
+ "publishable": true, "runs_per_cell": 100, "total_runs": 10800, "harness_errors": 0,
+ "commit": "0000000000000000000000000000000000000000", "model": "scripted-deterministic",
+ "environment": {"os": "…", "cpu": "…", "python": "…", "postgres": "…"},
+ "disclosures": ["ERP and email are idempotent with every kind of provider."],
+ "variants": [{"id": "direct", "name": "Direct", "description": "Nothing is saved or retried."},
+              {"id": "blackbox", "name": "BLACKBOX", "description": "The SDK of this repository."}],
+ "cells": [
+  {"scenario": "unknown_outcome", "subcase": "late_arrival", "mode": "queryable",
+   "variant": "blackbox", "n": 20, "harness_errors": 0,
+   "completed": {"k": 10, "low": 0.299, "high": 0.701},
+   "duplicates": {"k": 10, "low": 0.299, "high": 0.701},
+   "false_success": {"k": 10, "low": 0.299, "high": 0.701},
+   "needs_human": {"k": 0, "low": 0.0, "high": 0.161},
+   "nondeterministic": {"k": 0, "low": 0.0, "high": 0.161},
+   "recovery_ms": {"n": 20, "p50": 1500.0, "p95": 2500.0},
+   "duration_ms": {"p50": 3000.0, "p95": 4000.0},
+   "db_writes_p50": 40}]}
+```
+
+- `variants`: all of them, in the order to show, whatever their number. `blackbox` is the id that
+  the others are compared with. Every `variant` of a cell is one of these ids.
+- `disclosures`: plain sentences, shown next to the results. The page adds the `model` itself.
+- `cells`: one per scenario, subcase, mode and variant. `subcase: null` is the whole scenario, with
+  its subcases included; it is always there, and the subcases are more cells. `scenario` and
+  `subcase` are shown with spaces for underscores. `control` is the scenario without faults.
+- `n` is the valid runs, and the denominator of every rate. Harness errors are not in `n`: they are
+  counted in the cell and, for all runs, at the top. With `n: 0` the rates are ignored.
+- Each rate is `k` runs of `n`, and its 95% Wilson interval from 0 to 1. A run can count in several:
+  - `completed`: exactly one payment, one ERP order and one email.
+  - `duplicates`: at least one additional effect in the ledgers. It counts runs, not effects.
+  - `false_success`: the agent claimed success, and the ledgers do not show a completed run.
+  - `needs_human`: it stopped to ask a person. It does not include `nondeterministic`.
+  - `nondeterministic`: a BLACKBOX run that ended as `NONDETERMINISTIC`, which is a failure.
+- `recovery_ms`: from the fault to the end, over the `n` runs that recovered. Null if there are none.
+  `duration_ms`: the whole run. Null without valid runs. `db_writes_p50`: null if not measured.
+- `publishable: false` marks a quick run, and the page says so.
+
+The page compares each rate of BLACKBOX with the best rival of the same cell. A worse rate, by
+any amount, is a loss, and overlapping intervals are pointed out. Only the same rate is a tie. Duplicates,
+false successes and nondeterministic runs of BLACKBOX are listed with the losses even in a tie.
