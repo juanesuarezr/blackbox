@@ -1,8 +1,13 @@
+import json
 import re
+import socket
+import threading
 import time
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from itertools import chain
 from types import SimpleNamespace
+from urllib.parse import quote, quote_plus
 
 import httpx
 import psycopg
@@ -29,7 +34,7 @@ from blackbox_engine.types import (
 from blackbox_policy import Policy
 
 TIMEOUT = httpx.ReadTimeout("no answer")
-REFUSED = httpx.ConnectError("refused")
+REFUSED = httpx.ConnectError("refused", request=httpx.Request("POST", "http://provider/payments"))
 IDEMPOTENT = {"idempotent": True}
 POLICY = """
 rules:
@@ -197,6 +202,27 @@ def test_result_survives_a_short_outage(ex, monkeypatch, landed):
     assert ex.types(executor).count("call_committed") == 1
 
 
+def test_failure_saved_in_doubt_is_raised_although_another_run_goes_on(ex, monkeypatch):
+    provider, executor, append = Provider(status_error(422)), ex.run(), ex.store.append
+
+    def landed_but_unconfirmed(lease, type, *args):
+        append(lease, type, *args)
+        if type == "call_failed":
+            monkeypatch.setattr(ex.store, "append", append)
+            assert ex.run().call(provider.tool(), PO, 0) == {"payment": 1}
+            raise StoreUnavailable("connection lost")
+
+    monkeypatch.setattr(ex.store, "append", landed_but_unconfirmed)
+    messages = []
+    for worker in ex.before_and_after_crash(executor):
+        with pytest.raises(ToolFailed, match="422") as failure:
+            worker.call(provider.tool(), PO, 0)
+        messages.append(str(failure.value))
+    assert messages[0] == messages[1]
+    assert provider.sent == ["pay:po:1:g1", "pay:po:1:g2"]
+    assert ex.op().status == OpStatus.COMMITTED
+
+
 def test_replay_returns_the_same_without_calling(ex):
     provider, executor = Provider(lambda args: {1: (2, 3)}), ex.run()
     first = executor.call(provider.tool(), PO, 0)
@@ -316,6 +342,63 @@ def test_error_with_nul_still_pauses(ex):
         executor.call(provider.tool(), PO, 0)
     assert ex.op().status == OpStatus.NEEDS_HUMAN
     assert ex.status(executor) == RunStatus.NEEDS_HUMAN
+
+
+@pytest.fixture
+def refused_url():
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    return f"http://127.0.0.1:{port}/"  # nobody listens there any more
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_refused_redirect_after_a_charge_is_not_a_refused_payment(ex, refused_url, status):
+    charges = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            charges.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(status)
+            self.send_header("Location", refused_url)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    def pay(args, key):
+        httpx.post(url, json=args, follow_redirects=True, trust_env=False).raise_for_status()
+
+    executor = ex.run()
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/payments"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with pytest.raises(RunPaused):
+            executor.call(ToolSpec("pay", pay, "write", key=lambda a: "po:1"), PO, 0)
+        server.shutdown()
+    assert len(charges) == 1
+    assert ex.types(executor)[-2:] == ["call_unknown", "approval_requested"]
+    assert ex.op().status == OpStatus.NEEDS_HUMAN
+
+
+def test_refused_connection_is_known_not_to_be_sent(ex, refused_url):
+    def pay(args, key):
+        attempts.append(key)
+        httpx.post(refused_url, json=args, follow_redirects=True, trust_env=False)
+
+    attempts = []
+    with pytest.raises(ToolFailed, match="ConnectError"):
+        ex.run().call(ToolSpec("pay", pay, "write", key=lambda a: "po:1"), PO, 0)
+    assert len(attempts) == 5 and ex.op().status == OpStatus.FAILED
+
+
+def test_lookup_before_a_resend_says_nothing_about_it(ex):
+    provider = Provider(TIMEOUT, ("effect", TIMEOUT))
+    started = time.monotonic()
+    ex.run().call(provider.tool(lookup=provider.lookup, settles_within=1), PO, 0)
+    assert len(provider.effects) == 1
+    assert time.monotonic() - started < 1.8  # looked up at once, not after settling again
 
 
 def test_human_says_happened_returns_supplied_result(ex):
@@ -639,7 +722,24 @@ class Unprintable:
         raise RuntimeError
 
 
-@pytest.mark.parametrize("value,text", [({1}, "{1}"), (float("nan"), "nan"), (Unprintable(), "<")])
+def nested(depth):
+    value = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "value,text",
+    [
+        ({1}, "{1}"),
+        (float("nan"), "nan"),
+        (Unprintable(), "<"),
+        (nested(2000), "[[["),  # json can encode it, but Python code cannot walk it
+        (nested(100_000), "<list>"),
+    ],
+    ids=["set", "nan", "unprintable", "deep", "very deep"],
+)
 def test_unserializable_result_is_committed_not_resent(ex, value, text):
     def effect(args):
         provider.effects.append(args)
@@ -685,6 +785,31 @@ def test_redacted_field_never_reaches_database(ex):
             text = str([row[0].encode().decode("unicode_escape") for row in rows])
             assert rows and "4242 4242" not in text and "4242%20" not in text
             assert f'"{cvv}"' not in text and f" {cvv} " not in text
+
+
+def test_encoded_redacted_field_never_reaches_database(ex):
+    secret = 'clé "de" paiement/99887766'
+    forms = [
+        quote(secret, safe=""),
+        quote_plus(secret),
+        json.dumps(secret),
+        json.dumps(secret, ensure_ascii=False),
+        repr(secret),
+    ]
+    options = {"redact": frozenset({"token"})}
+    args = PO | {"token": secret}
+    for number, form in enumerate(forms):
+        args["po"] = number
+        echo = Provider(lambda a: f"body {form} end")
+        assert ex.run().call(echo.tool(**options), args, 0).count("[REDACTED]") == 1
+        args["po"] = f"error {number}"
+        with pytest.raises(RunPaused):
+            ex.run().call(Provider(ValueError(f"body {form} end")).tool(**options), args, 0)
+
+    with psycopg.connect(ex.dsn, options=f"-c search_path={ex.schema}") as conn:
+        for table in ("runs", "events", "operations", "approvals"):
+            rows = conn.execute(f"SELECT to_json(t)::text FROM {table} t").fetchall()
+            assert rows and "99887766" not in str(rows)  # the part no encoding changes
 
 
 def test_redacted_arguments_still_distinguish_calls(ex):

@@ -61,7 +61,10 @@ def http_error(status, history=()):
 @pytest.mark.parametrize(
     "error,expected",
     [
-        (httpx.ConnectError("refused"), "not_sent"),
+        (httpx.ConnectError("refused", request=httpx.Request("POST", "http://p")), "not_sent"),
+        # Without its request, or for a GET, it could be the second request of a redirect.
+        (httpx.ConnectError("refused"), "unknown"),
+        (httpx.ConnectError("refused", request=httpx.Request("GET", "http://p")), "unknown"),
         *((http_error(status), "rejected") for status in (400, 401, 404, 422)),
         (http_error(429), "throttled"),
         *((http_error(status), "unknown") for status in (302, 408, 409, 425, 500, 503)),

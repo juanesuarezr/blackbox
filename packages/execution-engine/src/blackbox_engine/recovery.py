@@ -19,6 +19,10 @@ class ToolSpec:
     idempotency key and returns the result, or None if the provider has no such operation; it
     must raise if it cannot tell.
 
+    An idempotency key is reused until `key_retention` after the first send. Declare less than
+    the provider keeps it: the margin must cover the longest delay with which a request can
+    arrive, or a late resend finds the key forgotten and acts again.
+
     `settles_within` counts from just before the call, so it must also cover the time the call
     can take: after it, "not found" is trusted and the action is sent again.
     """
@@ -36,13 +40,17 @@ class ToolSpec:
 
 
 def classify_error(e: Exception) -> Literal["not_sent", "rejected", "throttled", "unknown"]:
-    """What the error proves about the effect. Anything not recognized is unknown."""
+    """What the error proves about the effect. Anything not recognized is unknown.
+
+    It only sees the request that failed. If the function sent others before, by itself or in a
+    custom httpx auth flow, "not_sent" and "rejected" say nothing about them.
+    """
     # An httpx error can only exist if httpx is loaded, so the engine need not depend on it.
     httpx = sys.modules.get("httpx")
     if httpx is None:
         return "unknown"
     if isinstance(e, httpx.ConnectError):
-        return "not_sent"
+        return "not_sent" if _is_first_request(e, httpx) else "unknown"
     # After a redirect, the status says nothing about the request that was redirected.
     if isinstance(e, httpx.HTTPStatusError) and not e.response.history:
         status = e.response.status_code
@@ -51,6 +59,19 @@ def classify_error(e: Exception) -> Literal["not_sent", "rejected", "throttled",
         if 400 <= status < 500 and status not in (408, 409, 425):
             return "rejected"
     return "unknown"
+
+
+def _is_first_request(e: Exception, httpx: Any) -> bool:
+    """False if the request may come from a redirect: then an earlier one did reach a server.
+
+    httpx turns a redirected POST into a GET, or (307, 308) copies it without loading its body.
+    An original GET or streamed body looks the same, and counts as a redirect.
+    """
+    try:
+        e.request.content
+    except (RuntimeError, httpx.RequestNotRead):  # no request attached, or body not loaded
+        return False
+    return e.request.method != "GET"
 
 
 def settled(spec: ToolSpec, op: OpView, looked_up_at: datetime | None) -> bool:

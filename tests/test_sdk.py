@@ -151,6 +151,28 @@ def test_changed_replay_is_nondeterministic(bb, db, change):
     assert "position" in error and ("boom" in error) == (change == "early error")
 
 
+@pytest.mark.parametrize("ending", ["return", "error"])
+def test_run_cannot_finish_with_an_interrupted_write_it_no_longer_makes(bb, db, ending):
+    effects = []
+
+    @bb.tool(effect="write", **KEY)
+    def pay(po):
+        effects.append(po)
+        raise KeyboardInterrupt
+
+    @bb.agent
+    def agent(order):
+        if not effects:
+            pay(1)
+        if ending == "error":
+            raise ValueError("boom")
+        return "done"
+
+    result = crash_then_resume(bb, db, agent)
+    assert (result.status, result.result) == ("NONDETERMINISTIC", None)
+    assert db.store.get_op("pay", "po:1").status == "STARTED" and effects == [1]
+
+
 def test_step_value_is_stable_across_replay(bb, db):
     die = dies_once()
 

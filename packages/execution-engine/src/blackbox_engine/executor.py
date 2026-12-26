@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 from blackbox_policy import Action, Policy
 
@@ -203,8 +203,13 @@ class Executor:
                 in_doubt = True
                 time.sleep(delay)
             except OpConflict as conflict:
-                if in_doubt and self._owns(call, conflict.op) and conflict.op.status == op.status:
-                    break  # the try in doubt was committed
+                ours = self._owns(call, conflict.op)
+                # The try in doubt was committed. Only our FAILED lets another run take the
+                # operation from us, so if one has it by now, that was committed too.
+                if in_doubt and (
+                    conflict.op.status == op.status if ours else op.status == OpStatus.FAILED
+                ):
+                    break
                 raise
         self._remember(type, call.position, data)
 
@@ -326,6 +331,7 @@ class Executor:
                     delay = 0.0
                     continue  # the key may have expired meanwhile
                 in_doubt = op.status == OpStatus.UNKNOWN and not settled(spec, op, looked_up_at)
+                looked_up_at = None
                 self._send(call, op, in_doubt)
                 delay = _backoff(op.attempts + 1)
             else:
@@ -421,10 +427,9 @@ class Executor:
     def _commit(self, call: Call, result: Any, source: str, op: OpView | None = None) -> None:
         """Journal a success. With `op` it is new: our own operation becomes COMMITTED."""
         try:
-            stored = json.loads(json.dumps(result, allow_nan=False))
+            stored = call.scrub(json.loads(json.dumps(result, allow_nan=False)))
         except Exception:  # it did happen: whatever is wrong with the result, record that
-            stored = {NOT_SERIALIZABLE: _text(repr, result)}
-        stored = call.scrub(stored)
+            stored = call.scrub({NOT_SERIALIZABLE: _text(repr, result)})
         change = None
         facts = {}
         if op is not None:
@@ -452,7 +457,7 @@ def _outcome(call: Call) -> Any:
     result = call.recorded["call_committed"]["result"]
     if isinstance(result, dict) and result.keys() == {NOT_SERIALIZABLE}:
         raise ResultNotSerializable(result[NOT_SERIALIZABLE])
-    return copy.deepcopy(result)
+    return json.loads(json.dumps(result))  # a copy; deepcopy fails on less nesting than scrub
 
 
 def _provider_key(op: OpView) -> str:
@@ -505,7 +510,7 @@ def _scrub(value: Any, secrets: frozenset[str], shortest: int) -> Any:
 
 
 def _secrets(value: Any, names: frozenset[str], inside: bool = False) -> frozenset[str]:
-    """Every scalar under a redacted name, also as it looks in a URL or a repr."""
+    """Every scalar under a redacted name, also as it looks in a URL, a form, JSON or a repr."""
     if isinstance(value, dict):
         parts = [_secrets(v, names, inside or k in names) for k, v in value.items()]
         return frozenset().union(*parts)
@@ -514,4 +519,13 @@ def _secrets(value: Any, names: frozenset[str], inside: bool = False) -> frozens
     if not inside or value is None or isinstance(value, bool) or value == "":
         return frozenset()
     text = str(value)
-    return frozenset({text, quote(text, safe="", errors="replace"), repr(text)[1:-1]})
+    return frozenset(
+        {
+            text,
+            quote(text, safe="", errors="replace"),
+            quote_plus(text, errors="replace"),
+            json.dumps(text)[1:-1],
+            json.dumps(text, ensure_ascii=False)[1:-1],  # what httpx sends
+            repr(text)[1:-1],
+        }
+    )
