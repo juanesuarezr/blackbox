@@ -72,7 +72,7 @@ What an error proves decides the state:
 
 | Error | Meaning |
 |---|---|
-| httpx could not connect | Not sent: try again, up to 5 sends |
+| httpx `ConnectError`, which does not include a connection timeout | Not sent: try again, up to 5 sends |
 | 429 | Refused for now: try again, up to 5 sends |
 | Other 4xx, except 408, 409 and 425 | Rejected: `FAILED` |
 | Anything else: timeout, 5xx, lost connection, another exception | `UNKNOWN` |
@@ -103,7 +103,8 @@ shows all the fields.
 - `op` is `gt`, `lte` or `not_in`, over an argument (`args.amount_usd`), the spend of the run
   (`run.spend_usd`, from the tool's `spend=`) or its model cost (`run.model_cost_usd`).
 - A missing or invalid value is denied, not ignored.
-- Each decision is saved with the hash of the file, and a replay reuses it.
+- Each decision is saved with the hash of the file, and a replay reuses it. The exception is a model
+  call interrupted during its fallback: it has already spent money, so its policy is checked again.
 
 It is a guard for mistakes of the agent. It is not a security boundary, because it runs in the agent's process.
 

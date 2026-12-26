@@ -505,7 +505,7 @@ def test_the_readme_says_what_the_results_say():
     control = [found["control", None, "queryable", v] for v in VARIANTS]
     direct, _, lookup, own = (round(cell["duration_ms"]["p50"], -1) for cell in control)
     asked = rate("server_crash", "payments_kill_before", "opaque", "needs_human")
-    alone = rate("server_crash", "payments_kill_before", "opaque", "completed", "direct")
+    [alone] = {rate("server_crash", "payments_kill_before", "opaque", "completed", v) for v in VARIANTS[:3]}
     [repeated] = {rate("duplicate_delivery", None, m, "duplicates") for m in ("queryable", "opaque")}
     text = " ".join(readme.split())
     for claim in (
@@ -514,7 +514,7 @@ def test_the_readme_says_what_the_results_say():
         f"takes effect ({rate('concurrency', 'frozen_before_payment', 'queryable', 'duplicates')})",
         f"start together ({together[0]} against {together[1]} with the lookup)",
         f"in about {recovery[1]:.1f} s, against {recovery[0]:.1f} s",
-        f"asked a person in {asked} runs. The direct version finished {alone} alone",
+        f"asked a person in {asked} runs. The other three versions finished {alone} alone",
         f"about {own:.0f} ms, against {direct:.0f} ms with nothing and {lookup:.0f} ms with checkpoints",
         f"{control[3]['db_writes_p50']:g} database writes, against {control[2]['db_writes_p50']:g}",
         f"{summary['total_runs']:,} runs, at least"

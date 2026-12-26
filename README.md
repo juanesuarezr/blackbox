@@ -33,6 +33,8 @@ has it, and otherwise a script; the page says which.
 
 ## Add it to an agent
 
+It is not on PyPI, so for now try it inside a clone, with its Postgres running: see [Development](#development).
+
 ```python
 import httpx
 from blackbox import Blackbox
@@ -58,7 +60,8 @@ bb.start(purchase_agent, {"po_id": "PO-1", "amount_usd": 10_000}, run_id="PO-1")
 - `key` names the business action. The same key is one payment, in any run and by any agent.
 - `lookup`, `settles_within`, `idempotent` and `key_retention` declare what the provider can do.
   **BLACKBOX believes you**: a wrong declaration breaks the guarantees.
-- After a crash, call `start` again with the same `run_id`, or keep `blackbox worker module:bb` running.
+- After a crash, a running `blackbox worker module:bb` continues the run. Or call `start` again with the same
+  `run_id` once the dead worker's lease has expired, 10 s by default. Before that it only returns `RUNNING`.
 - The agent runs again from the top, so its code must be deterministic. Read data with
   `@bb.tool(effect="read")`, call models with `bb.model()`, and get the time or random values with
   `bb.step()`.
@@ -85,11 +88,14 @@ Finished calls return their saved result. An unknown one is resolved by the firs
 |---|---|
 | Deduplicates by key, and the key is still valid | Sends again with the **same** key |
 | Can be asked, and has the action | Takes that result and sends nothing |
-| Can be asked, and does not have it | Waits until `settles_within` has passed, asks again, and only then sends |
+| Can be asked, and does not have it | Sends only if it is still missing once `settles_within` has passed |
 | Can be asked, but you gave no `settles_within` | Asks a person, if the action does not appear |
 | Neither | Asks a person |
 
 After 5 sends without a known outcome it asks a person in every case. Reads are simply repeated.
+
+A person answers in the dashboard: `uv run python -m blackbox_dashboard.app`. A worker, or another `start`,
+then continues the run.
 More in [architecture](docs/architecture.md).
 
 ## What it guarantees
@@ -159,8 +165,8 @@ faults and their mix, so they say nothing about how often you would pay twice.
 - **Idempotent providers.** Stable keys and saved results did as well in every scenario, with less overhead.
   If all your writes are idempotent, you may not need this.
 - **Unattended opaque providers.** It stops when in doubt, even if nothing was charged. When the
-  worker died before the payment got through, it asked a person in 11/11 runs. The direct version
-  finished 11/11 alone.
+  worker died before the payment got through, it asked a person in 11/11 runs. The other three
+  versions finished 11/11 alone.
 - **Late or repeated requests without idempotency.** It can pay twice.
 - **Recovery time.** It first waits for the dead worker's lease to expire: up to 1 s in the benchmark, and
   10 s by default.
@@ -189,7 +195,7 @@ test it.
 
 - [once](https://frogscooper.dev/once/concepts/) is the closest: a Python library where a `verify`
   function decides whether an interrupted tool call is taken as done or runs again. It also supports
-  [`async`, SQLite and any MCP server](https://github.com/frogscooper/once). Its documentation warns
+  [`async`, SQLite and any stdio MCP server](https://github.com/frogscooper/once). Its documentation warns
   that a check may not see a slow call yet; `settles_within` is our answer to that.
 - [AWS durable execution](https://docs.aws.amazon.com/durable-execution/sdk-reference/error-handling/errors/)
   can refuse to repeat an interrupted step, and tells you to check the external system yourself.
