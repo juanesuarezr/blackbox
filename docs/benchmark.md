@@ -86,6 +86,9 @@ in the file and in the report. This rule was set before the full run.
 ## The published run
 
 - It measured commit `42c7103`, on an Apple M5 with 10 cores and 16 GB, with 8 runs at a time.
+- **That commit is `0d1db43` in this repository.** The authorship of the history was changed after the run, which
+  changes every hash and no file. The results keep the hash they were measured with. Both commits have the tree
+  `ac3918b`: check it with `git rev-parse 0d1db43^{tree}`.
 - The 10,800 runs took 44.5 minutes. 28 had harness errors, which left some cells with fewer than 100 valid runs.
   So the rule above added 3 seeds to every cell, in about 1.3 minutes more: 11,124 runs.
 - **The machine was not idle.** Other applications were open and the swap was nearly full. That can explain the
