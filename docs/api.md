@@ -234,7 +234,7 @@ The dashboard reads this schema. The numbers of this example are invented, to sh
 - `n` is the valid runs, and the denominator of every rate. Harness errors are not in `n`: they are
   counted in the cell and, for all runs, at the top. With `n: 0` the rates are ignored.
 - Each rate is `k` runs of `n`, and its 95% Wilson interval from 0 to 1. A run can count in several:
-  - `completed`: exactly one payment, one ERP order and one email.
+  - `completed`: exactly one payment, one ERP order and one email, and the agent claimed success.
   - `duplicates`: at least one additional effect in the ledgers. It counts runs, not effects.
   - `false_success`: the agent claimed success, and the ledgers do not show a completed run.
   - `needs_human`: it stopped to ask a person. It does not include `nondeterministic`.
