@@ -72,10 +72,18 @@ version = "0.1.0"
 source = { editable = "benchmarks" }
 dependencies = [
     { name = "blackbox-demo" },
+    { name = "blackbox-engine" },
+    { name = "blackbox-faults" },
+    { name = "psycopg", extra = ["binary"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "blackbox-demo", editable = "apps/demo" }]
+requires-dist = [
+    { name = "blackbox-demo", editable = "apps/demo" },
+    { name = "blackbox-engine", editable = "packages/execution-engine" },
+    { name = "blackbox-faults", editable = "packages/fault-injection" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3,<4" },
+]
 
 [[package]]
 name = "blackbox-dashboard"

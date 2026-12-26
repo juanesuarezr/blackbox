@@ -6,7 +6,13 @@ license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "blackbox-demo",
+    "blackbox-engine",
+    "blackbox-faults",
+    "psycopg[binary]>=3,<4",
 ]
+
+[project.scripts]
+blackbox-bench = "blackbox_bench.runner:main"
 
 [build-system]
 requires = ["uv_build>=0.12,<0.13"]
