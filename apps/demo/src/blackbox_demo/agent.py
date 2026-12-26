@@ -11,7 +11,8 @@ SYSTEM = """You restock a warehouse. Reply with one JSON object: {"tool": ..., "
 Use each tool once, in this order. Their results arrive as user messages.
 1. check_inventory {"sku"}: tells the shortage.
 2. get_quotes {"sku", "qty"}: qty is the shortage.
-3. pay_supplier {"po_id", "supplier_id", "amount_usd"}: the cheapest supplier; qty times its unit price.
+3. pay_supplier {"po_id", "supplier_id", "amount_usd"}: choose the lowest unit_price_usd \
+first, then its supplier_id. amount_usd is qty times that lowest price. A higher price is a mistake.
 4. update_erp {"po_id", "supplier_id", "amount_usd", "sku", "qty"}: what was paid and bought.
 5. send_confirmation {"po_id", "supplier_id", "amount_usd"}: what was paid.
 Once all five have a result, reply {"tool": "done", "args": {}}."""

@@ -1,6 +1,8 @@
 # Dashboard API
 
-    docker compose up -d --wait
+    docker compose up                              # http://127.0.0.1:8080, all in containers
+
+    docker compose up -d --wait postgres
     uv run python -m blackbox_demo.controller      # http://127.0.0.1:8080, with the live demo
     uv run python -m blackbox_dashboard.app        # any database (BLACKBOX_DSN), without /api/demo
 
@@ -145,7 +147,7 @@ data: {"status": "COMPLETED"}
 
 ```json
 {"token": "9200637c118b48e584b6f11f3dc3b337", "mode": "opaque", "fault": "kill",
- "injected_latency_ms": 600,
+ "model": "scripted-deterministic", "injected_latency_ms": 600,
  "settings": {"client_timeout": 2.0, "settles_within": 4.0, "lease_ttl": 2.0},
  "agents": {
   "direct": {"order": {"po_id": "PO-cfdcc1712101-direct", "sku": "WIDGET"},
@@ -155,6 +157,11 @@ data: {"status": "COMPLETED"}
 ```
 
 The latency is injected and must be shown as such. Settings are in seconds.
+
+`GET /api/demo`: `{"model": "qwen2.5:3b"}`, the main model, chosen when the server starts. It is
+`BLACKBOX_MODEL` if the Ollama at `BLACKBOX_OLLAMA` has it, and the scripted one otherwise. With
+Ollama, `settings` also has its `model_timeout`. The fallback is always the scripted model, and only
+BLACKBOX has one. The journal tells which model gave each answer.
 
 `GET /api/demo/{token}`: the same, and for each agent its `log` and `ledger`.
 

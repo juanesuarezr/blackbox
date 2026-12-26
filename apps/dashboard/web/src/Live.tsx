@@ -46,6 +46,8 @@ interface Saved {
 const KEY = 'blackbox-demo'
 const restore = (): Saved | null => JSON.parse(sessionStorage.getItem(KEY) ?? 'null')
 
+const nameModel = (model: string) => `${model}, ${model.startsWith('scripted') ? 'a script and not an LLM' : 'a real LLM'}`
+
 export function Live() {
   const [saved, setSaved] = useState(restore)
   const [mode, setMode] = useState<Mode>(saved?.mode ?? 'queryable')
@@ -193,7 +195,7 @@ function Recording({ focus, demo, events, kills, mode, stale }: RecordingProps) 
     (c) => c !== 'fallback' || lanes?.some((l) => l.calls.some((call) => call.channel === c)),
   )
   const answers = events.filter((e) => e.type === 'model_committed')
-  const models = [...new Set(answers.map((e) => e.data.model as string))]
+  const byFallback = answers.filter((e) => e.data.provider === 'fallback')
 
   const byHand = VARIANTS.filter((v) => kills[v]?.length).map((v) => `${NAMES[v]} (${plural(kills[v]!.length, 'time')})`)
   const labelOf = (options: readonly { value: string; label: string }[], value: string) => options.find((o) => o.value === value)?.label
@@ -214,10 +216,9 @@ function Recording({ focus, demo, events, kills, mode, stale }: RecordingProps) 
         </li>
         <li>
           <strong>Model:</strong>{' '}
-          {models.length
-            ? models.map((m) => (m.startsWith('scripted') ? `${m}, a script and not an LLM` : `${m}, a real LLM`)).join('; ')
-            : 'named here after its first answer'}
-          .
+          {demo ? nameModel(demo.model) : 'named here once a demo starts'}.
+          {byFallback.length > 0 &&
+            ` The fallback gave ${byFallback.length} of the ${plural(answers.length, 'answer')} to BLACKBOX: ${nameModel(byFallback[0].data.model)}.`}
         </li>
         <li>
           <strong>Same agent:</strong> both lanes run the same code, planned fault and supervisor. Each has its own order number.

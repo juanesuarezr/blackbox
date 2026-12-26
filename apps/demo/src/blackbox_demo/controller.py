@@ -1,6 +1,6 @@
 """The live demo: the same order, provider and fault for an agent without and with BLACKBOX.
 
-    docker compose up -d --wait
+    docker compose up -d --wait postgres
     uv run python -m blackbox_demo.controller
 
 It serves the dashboard of blackbox_dashboard with these routes added. See docs/api.md.
@@ -8,10 +8,14 @@ It serves the dashboard of blackbox_dashboard with these routes added. See docs/
 One demo runs at a time. A run that pauses for a human stops counting as running. Once somebody
 decides, by whatever means, the controller itself starts a worker to continue it, when no other
 demo is running. Demos and ledgers live in memory: they do not survive this process.
+
+If the Ollama at BLACKBOX_OLLAMA has BLACKBOX_MODEL when this starts, that is the main model and
+the scripted one the fallback. Otherwise, or with BLACKBOX_OLLAMA empty, both are the scripted one.
 """
 
 import asyncio
 import logging
+import os
 import subprocess
 import threading
 import uuid
@@ -19,6 +23,7 @@ from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, get_args
 
+import httpx
 import psycopg
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -28,7 +33,7 @@ from blackbox_dashboard.app import Json, main
 from blackbox_engine.store import Store
 from blackbox_faults.plan import FOREVER, Fault
 
-from .runtimes import Mode
+from .runtimes import MODEL, Mode
 from .supervisor import Environment, Outcome, environment, new_order, supervise
 
 LATENCY_MS = 600  # injected before every request, to make it visible
@@ -36,6 +41,10 @@ LATENCY_MS = 600  # injected before every request, to make it visible
 # Settings asks. A payment held by the proxy when its worker is killed arrives well before.
 SETTINGS = {"client_timeout": 2.0, "settles_within": 4.0, "lease_ttl": 2.0}
 DEADLINE = 90  # seconds; every kill by hand adds a whole run of the direct agent
+# Without a GPU, a 3B model took 22 s to answer on a fast laptop, and Ollama can make the two agents
+# take turns.
+OLLAMA_SETTINGS = {"model_timeout": 120.0}
+OLLAMA_DEADLINE = 900
 EXTRA_ROUNDS = 3  # supervisions of a run that can go on, without a human in between
 POLL = 0.3
 
@@ -82,8 +91,9 @@ class _Closing(Exception):
 
 
 class Controller:
-    def __init__(self, dsn: str, schema: str):
-        self._dsn, self._schema = dsn, schema
+    def __init__(self, dsn: str, schema: str, ollama: str | None, model: str):
+        self._dsn, self._schema, self._ollama, self.model = dsn, schema, ollama, model
+        self._settings = SETTINGS | (OLLAMA_SETTINGS if ollama else {})
         self._store = Store(dsn, schema)
         self._lock = threading.Lock()  # over everything below, and every Lane
         self._closing = threading.Event()
@@ -99,7 +109,9 @@ class Controller:
                 raise HTTPException(409, "a demo is already running")
             self._store.migrate()  # also tells whether Postgres is there before starting anything
             if self._env is None:
-                self._env = self._resources.enter_context(environment(self._dsn, self._schema))
+                self._env = self._resources.enter_context(
+                    environment(self._dsn, self._schema, self._ollama)
+                )
             order = new_order()
             # The ledger only knows purchase orders, so each agent needs its own number.
             lanes = [
@@ -158,8 +170,9 @@ class Controller:
         return {
             "mode": demo.mode,
             "fault": demo.fault,
+            "model": self.model,
             "injected_latency_ms": LATENCY_MS,
-            "settings": SETTINGS,
+            "settings": self._settings,
             "agents": {
                 lane.variant: {
                     "order": lane.order,
@@ -173,7 +186,7 @@ class Controller:
 
     def _drive(self, demo: Demo, lane: Lane) -> None:
         """Supervise a lane, again after each human decision, until it ends."""
-        settings = replace(self._env.settings, **SETTINGS)
+        settings = replace(self._env.settings, model=self.model, **self._settings)
         previous = None
         rounds = 0
         try:
@@ -184,7 +197,7 @@ class Controller:
                     lane.order,
                     lane.token,
                     settings,
-                    deadline_s=DEADLINE,
+                    deadline_s=OLLAMA_DEADLINE if self._ollama else DEADLINE,
                     on_worker=lambda worker: self._register(lane, worker),
                 )
                 # Its last worker may have died after changing the run, so the journal decides.
@@ -263,8 +276,30 @@ def _join(first: Outcome, then: Outcome) -> Outcome:
     )
 
 
-def create_router(dsn: str, schema: str = "blackbox") -> APIRouter:
-    controller = Controller(dsn, schema)
+def find_ollama() -> tuple[str | None, str]:
+    """The URL of an Ollama that has the configured model, and that model. Or None and the script."""
+    url = os.environ.get("BLACKBOX_OLLAMA", "http://127.0.0.1:11434")
+    model = os.environ.get("BLACKBOX_MODEL", "qwen2.5:3b")
+    if url:
+        try:
+            response = httpx.get(f"{url.rstrip('/')}/api/tags", timeout=3, trust_env=False)
+            names = [found["name"] for found in response.raise_for_status().json()["models"]]
+            if model in names:
+                print(f"Main model: {model}, at {url}", flush=True)
+                return url, model
+            reason = f"{url} does not have {model}"
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError) as error:
+            reason = f"no Ollama at {url}: {error}"
+    else:
+        reason = "BLACKBOX_OLLAMA is empty"
+    print(f"Main model: {MODEL}, a script ({reason})", flush=True)
+    return None, MODEL
+
+
+def create_router(
+    dsn: str, schema: str = "blackbox", ollama: str | None = None, model: str = MODEL
+) -> APIRouter:
+    controller = Controller(dsn, schema, ollama, model)
 
     @asynccontextmanager
     async def lifespan(_):
@@ -272,6 +307,10 @@ def create_router(dsn: str, schema: str = "blackbox") -> APIRouter:
         await asyncio.to_thread(controller.close)
 
     router = APIRouter(prefix="/api/demo", lifespan=lifespan)
+
+    @router.get("")
+    def describe() -> Json:
+        return Json({"model": controller.model})
 
     @router.post("/start")
     def start(body: StartDemo) -> Json:
@@ -295,4 +334,4 @@ def create_router(dsn: str, schema: str = "blackbox") -> APIRouter:
 
 
 if __name__ == "__main__":
-    main(create_router)
+    main(lambda dsn, schema: create_router(dsn, schema, *find_ollama()))

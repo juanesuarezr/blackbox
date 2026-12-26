@@ -102,11 +102,14 @@ def next_action(messages: list[Message]) -> dict:
         offer = Quotes.model_validate(results["get_quotes"])
     except ValidationError as e:
         raise HTTPException(422, f"unreadable history: {e}") from e
-    best = min(offer.quotes, key=lambda q: q.unit_price_usd)
+    chosen = min(offer.quotes, key=lambda q: q.unit_price_usd)
+    paid = results.get("pay_supplier")
+    if isinstance(paid, dict):  # the main model may have paid another one before it failed
+        chosen = next((q for q in offer.quotes if q.supplier_id == paid.get("supplier_id")), chosen)
     payment = {
         "po_id": order.po_id,
-        "supplier_id": best.supplier_id,
-        "amount_usd": offer.qty * best.unit_price_usd,
+        "supplier_id": chosen.supplier_id,
+        "amount_usd": offer.qty * chosen.unit_price_usd,
     }
     if "pay_supplier" not in results:
         return {"tool": "pay_supplier", "args": payment}

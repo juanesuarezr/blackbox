@@ -243,7 +243,7 @@ def test_two_ctrl_c_stop_the_controller_and_its_workers(dsn, schema):
         port = sock.getsockname()[1]
     controller = subprocess.Popen(
         [sys.executable, "-m", "blackbox_demo.controller", f"--port={port}", f"--schema={schema}"],
-        env=os.environ | {"BLACKBOX_DSN": dsn},
+        env=os.environ | {"BLACKBOX_DSN": dsn, "BLACKBOX_OLLAMA": ""},
         stderr=subprocess.DEVNULL,
         start_new_session=True,  # its workers are in this group too
     )

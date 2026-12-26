@@ -53,6 +53,9 @@ class Settings:
     connect and another to answer, so 2 * 0.5 s; on localhost connecting takes no time, which
     leaves half as margin. It stays below the 2 s late arrival of the fault plans on purpose:
     that request breaks the promise that settles_within makes.
+
+    `model` is what the primary provider is asked for, and `model_timeout` is its own limit, None
+    for client_timeout. The fallback is always the scripted model.
     """
 
     proxy_url: str
@@ -61,6 +64,14 @@ class Settings:
     client_timeout: float = 0.5
     settles_within: float = 1.0
     lease_ttl: float = 1.0
+    model: str = MODEL
+    model_timeout: float | None = None
+
+    def ask_for(self, provider: str) -> tuple[str, float]:
+        """The model of a provider, and its timeout."""
+        if provider == "primary":
+            return self.model, self.model_timeout or self.client_timeout
+        return MODEL, self.client_timeout
 
 
 class Api:
@@ -71,12 +82,19 @@ class Api:
         self.headers = {"X-Run-Token": token, "X-Worker-Pid": str(os.getpid())}
         self._payments = f"/{mode}/payments"
 
-    def request(self, method: str, path: str, key: str | None = None, **options) -> Any:
+    def request(
+        self,
+        method: str,
+        path: str,
+        key: str | None = None,
+        timeout: float | None = None,
+        **options,
+    ) -> Any:
         response = httpx.request(
             method,
             self.settings.proxy_url + path,
             headers=self.headers | ({"Idempotency-Key": key} if key else {}),
-            timeout=self.settings.client_timeout,
+            timeout=timeout or self.settings.client_timeout,
             **options,
         )
         response.raise_for_status()
@@ -124,13 +142,15 @@ class Api:
 
     def ask(self, provider: str, messages: list[dict]) -> dict:
         """The request that Blackbox.model() sends."""
+        model, timeout = self.settings.ask_for(provider)
         body = {
-            "model": MODEL,
+            "model": model,
             "messages": messages,
             "response_format": {"type": "json_object"},
             "temperature": 0,
         }
-        reply = self.request("POST", f"/models/{provider}/v1/chat/completions", json=body)
+        path = f"/models/{provider}/v1/chat/completions"
+        reply = self.request("POST", path, timeout=timeout, json=body)
         return json.loads(reply["choices"][0]["message"]["content"])
 
 
@@ -259,11 +279,12 @@ class BlackboxRuntime:
             ModelProvider(
                 name,
                 f"{settings.proxy_url}/models/{name}/v1",
-                MODEL,
-                timeout=settings.client_timeout,
+                model,
+                timeout=timeout,
                 headers=api.headers,
             )
             for name in MODEL_PROVIDERS
+            for model, timeout in [settings.ask_for(name)]
         ]
 
     def start(self, order: dict, token: str) -> RunResult:

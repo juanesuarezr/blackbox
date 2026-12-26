@@ -113,6 +113,7 @@ export interface Demo {
   token: string
   mode: Mode
   fault: Fault
+  model: string
   injected_latency_ms: number
   agents: Record<Variant, Agent>
 }

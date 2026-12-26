@@ -218,8 +218,12 @@ def new_order() -> dict:
 
 
 @contextmanager
-def environment(dsn: str, schema: str = "blackbox") -> Iterator[Environment]:
+def environment(
+    dsn: str, schema: str = "blackbox", ollama: str | None = None
+) -> Iterator[Environment]:
     """Services and proxy on free ports of this process, with an empty ledger.
+
+    With `ollama`, the URL of one, it is the primary model provider instead of the scripted model.
 
     In the main thread it also turns a SIGTERM into SystemExit, unless the program handles that
     signal itself, so that no supervise() in this process leaves a worker behind.
@@ -227,7 +231,7 @@ def environment(dsn: str, schema: str = "blackbox") -> Iterator[Environment]:
     with (
         _sigterm_as_exit(),
         _serve(create_app()) as services_url,
-        _serve(create_proxy(services_url)) as proxy_url,
+        _serve(create_proxy(services_url, ollama)) as proxy_url,
     ):
         settings = Settings(proxy_url, dsn, schema)
         CheckpointRuntime.migrate(settings)

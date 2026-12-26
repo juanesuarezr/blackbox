@@ -40,7 +40,7 @@ CUT = {"RemoteProtocolError", "ReadError"}
 
 
 @contextmanager
-def upstream_server(name="upstream"):
+def upstream_server(name="upstream", delay_s=0):
     effects = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -52,6 +52,7 @@ def upstream_server(name="upstream"):
                 Effect(self.command, self.path, self.headers.items(), body, time.monotonic())
             )
             reply = f"{name}-{len(effects)}".encode()
+            time.sleep(delay_s)
             self.send_response(201)
             self.send_header("Content-Length", str(len(reply)))
             self.send_header("X-Upstream", name)
@@ -517,9 +518,10 @@ def test_latency_applies_to_every_forwarded_request(env):
 def test_ollama_gets_only_its_prefix():
     with (
         upstream_server() as (upstream, effects),
-        upstream_server("ollama") as (ollama, model_effects),
+        # Longer than httpx waits by default, as a real model on a CPU does.
+        upstream_server("ollama", delay_s=5.5) as (ollama, model_effects),
         proxy_server(upstream, ollama) as url,
-        httpx.Client(base_url=url, trust_env=False) as http,
+        httpx.Client(base_url=url, trust_env=False, timeout=15) as http,
     ):
         assert http.post("/models/primary/v1/chat/completions?a=1").text == "ollama-1"
         assert http.post("/models/fallback/v1/chat/completions").text == "upstream-1"

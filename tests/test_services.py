@@ -202,6 +202,9 @@ def test_model_takes_quantity_supplier_and_price_from_the_history(api):
     assert ask(api, messages)["args"] == {"sku": "GEAR", "qty": 3}
     messages.append(user({"tool": "get_quotes", "result": {"sku": "GEAR", "qty": 3, "quotes": quotes}}))
     assert ask(api, messages)["args"] == {"po_id": "PO-9", "supplier_id": "b", "amount_usd": 21}
+    # Another model paid the expensive one before this one took over.
+    messages.append(user({"tool": "pay_supplier", "result": {"id": "1", "supplier_id": "a", "amount_usd": 27.0}}))
+    assert ask(api, messages)["args"] == {"po_id": "PO-9", "supplier_id": "a", "amount_usd": 27, "sku": "GEAR", "qty": 3}
 
 
 def test_model_response_is_openai_shaped_and_admits_it_is_scripted(api):

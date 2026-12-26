@@ -168,9 +168,10 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
     )
 
     async def forward(scope, body: bytes) -> tuple[int, list, bytes]:
-        base, path = upstream, scope["raw_path"]
+        base, path, extensions = upstream, scope["raw_path"], {}
         if ollama and path.startswith(OLLAMA_PREFIX):
             base, path = ollama, path[len(OLLAMA_PREFIX) - 1 :]
+            extensions = {"timeout": {}}  # none: a real model is slow, and its client has a limit
         base = httpx.URL(base)
         target = base.raw_path.rstrip(b"/") + path
         if scope["query_string"]:
@@ -181,7 +182,7 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
             base,
             headers=[h for h in _end_to_end(scope["headers"]) if h[0].lower() != b"host"],
             content=body,
-            extensions={"target": target},
+            extensions=extensions | {"target": target},
         )
         response = await client.send(request, stream=True)
         try:
@@ -308,7 +309,7 @@ def _is_zombie(pid: int) -> bool:
 
 
 def _is_descendant(pid: int) -> bool:
-    while pid > 1:
+    while pid > 0:  # in a container without an init, this process is 1
         if pid == os.getpid():
             return True
         try:

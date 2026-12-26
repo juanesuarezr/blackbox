@@ -14,8 +14,11 @@ import pytest
 from blackbox_dashboard import app as app_module
 from blackbox_dashboard.app import create_app
 from blackbox_demo import controller as controller_module
-from blackbox_demo.controller import create_router
+from blackbox_demo.controller import create_router, find_ollama
+from blackbox_demo.runtimes import MODEL
+from blackbox_demo.services import ChatRequest, next_action
 from blackbox_demo.supervisor import _serve
+from fastapi import FastAPI, HTTPException
 from test_crash_matrix import counts, own_postgres, wait_until  # noqa: F401
 
 from blackbox_engine.store import Store
@@ -466,6 +469,50 @@ def test_demo_model_down(demo):
     assert agents["direct"]["status"] == "failed" and counts(agents["direct"]["ledger"]) == [0] * 3
     assert agents["blackbox"]["status"] == "completed"
     assert counts(agents["blackbox"]["ledger"]) == [1, 1, 1]
+
+
+def test_demo_with_a_real_model(dsn, schema, monkeypatch):
+    """It is slow, pays an expensive supplier, and then fails, so the script takes over."""
+    ollama, asked = FastAPI(), []
+
+    @ollama.get("/api/tags")
+    def tags():
+        return {"models": [{"name": "real:3b"}]}
+
+    @ollama.post("/v1/chat/completions")
+    def chat(body: dict):
+        asked.append(body["model"])
+        action = next_action(ChatRequest.model_validate(body).messages)
+        if len(asked) == 1:
+            time.sleep(controller_module.SETTINGS["client_timeout"] + 0.5)
+        if action["tool"] == "pay_supplier":
+            action["args"] |= {"supplier_id": "globex", "amount_usd": 11200}
+        if action["tool"] == "update_erp" and action["args"]["po_id"].endswith("-blackbox"):
+            raise HTTPException(500)
+        return {"choices": [{"message": {"content": json.dumps(action)}}]}
+
+    with _serve(ollama) as url:
+        monkeypatch.setenv("BLACKBOX_OLLAMA", url)
+        monkeypatch.setenv("BLACKBOX_MODEL", "real:7b")
+        assert find_ollama() == (None, MODEL)
+        monkeypatch.setenv("BLACKBOX_MODEL", "real:3b")
+        assert find_ollama() == (url, "real:3b")
+        with serve(dsn, schema, demo=create_router(dsn, schema, *find_ollama())) as api:
+            assert api.get("/api/demo").json() == {"model": "real:3b"}
+            token = api.post("/api/demo/start", json={"mode": "queryable"}).json()["token"]
+            wait_until(lambda: "running" not in [
+                a["status"] for a in api.get(f"/api/demo/{token}").json()["agents"].values()
+            ], 60)  # fmt: skip
+            demo = api.get(f"/api/demo/{token}").json()
+            run = api.get(f"/api/runs/{demo['agents']['blackbox']['run_id']}").json()
+    assert demo["model"] == "real:3b" and set(asked) == {"real:3b"}
+    for agent in demo["agents"].values():
+        assert agent["status"] == "completed" and counts(agent["ledger"]) == [1, 1, 1]
+        assert agent["ledger"]["erp"][0]["supplier_id"] == "globex"
+    answers = [e["data"]["model"] for e in run["events"] if e["type"] == "model_committed"]
+    assert answers == ["real:3b"] * 3 + [MODEL] + ["real:3b"] * 2
+    # The server is gone.
+    assert find_ollama() == (None, MODEL)
 
 
 def test_demo_refuses_invalid_requests(demo):
