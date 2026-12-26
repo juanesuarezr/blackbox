@@ -131,7 +131,8 @@ data: {"status": "COMPLETED"}
 - `kind: "policy"`: `approved` allows the call. Send no `result`.
 - `kind: "unknown"`: `approved: true` means "it did happen" and needs its `result`, which the
   agent receives as the tool's answer. In the demo, send the payment row of the ledger:
-  the agent needs its `id`. `approved: false` means "it did not happen", and **sends it again**.
+  the agent needs its `id`. `approved: false` means "it did not happen", and **sends it again**, except
+  that a key conflict makes the call fail, and a policy that denies the resend still applies.
 - `approved_by` is required free text. Nobody verifies it, and the interface must say so.
 - 409 `{"detail": "this approval was already decided"}`. 404 if it does not exist. 422
   `{"detail": "a result is required to confirm that it happened, and only then"}`.
