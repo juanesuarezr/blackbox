@@ -267,6 +267,39 @@ def test_a_freeze_longer_than_the_client_timeout_still_delivers(env):
     assert (env.log()[0]["status"], env.log()[0]["signalled"]) == (201, True)
 
 
+@pytest.mark.parametrize(
+    "timeout, seen", [(5, "201 upstream-2 False\n"), (0.5, "ReadTimeout\n")]
+)
+def test_freeze_before_holds_the_effect_and_then_delivers_its_answer(env, timeout, seen):
+    """A client timeout runs on during the freeze. If it ends first, the worker wakes up to it."""
+    env.plan(Fault(match="pay", action="freeze_before", delay_s=1.5))
+    worker, sent_at = env.worker(timeout=timeout), time.monotonic()
+    go(worker)
+    wait_until(lambda: state(worker) == "T")
+    assert env.effects == [] and env.log()[0]["signalled"]
+    assert call(env.worker()) == "201 upstream-1 False"  # the successor overtakes it
+    assert worker.stdout.readline() == seen
+    assert env.effects[1].at - sent_at >= 1.45
+    assert state(worker) != "T"
+    wait_until(lambda: env.log()[0]["duration_ms"] is not None)
+    assert (env.log()[0]["status"], env.log()[0]["fault"]) == (201, "freeze_before")
+
+
+def test_freeze_before_wakes_the_worker_even_if_the_upstream_is_down():
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        port = sock.getsockname()[1]
+    with proxy_server(f"http://127.0.0.1:{port}") as url:
+        env = Env(url, [])
+        try:
+            env.plan(Fault(match="pay", action="freeze_before", delay_s=0.3))
+            worker = env.worker()
+            assert call(worker) in CUT
+            assert state(worker) != "T"
+            assert env.log()[0]["upstream_failed"] and env.log()[0]["signalled"]
+        finally:
+            env.close()
+
+
 def test_clear_context_signals_before_the_response(env):
     env.plan(Fault(match="pay", action="clear_context"))
     assert call(env.worker()) == "201 upstream-1 True"
@@ -397,7 +430,9 @@ def test_forwarded_requests_may_have_any_host_origin_and_type(env):
 
 
 @pytest.mark.parametrize("reaped", [True, False])
-@pytest.mark.parametrize("action", ["kill_before", "kill_after", "stop_after", "clear_context"])
+@pytest.mark.parametrize(
+    "action", ["kill_before", "kill_after", "freeze_before", "stop_after", "clear_context"]
+)
 def test_a_pid_that_already_exited_does_not_break_the_proxy(env, action, reaped):
     gone = env.worker()
     gone.kill()
@@ -405,7 +440,7 @@ def test_a_pid_that_already_exited_does_not_break_the_proxy(env, action, reaped)
         gone.wait()
     else:
         wait_until(lambda: state(gone) == "Z")
-    delay_s = 0.1 if action == "stop_after" else 0
+    delay_s = 0.1 if action in ("freeze_before", "stop_after") else 0
     env.plan(Fault(match="pay", action=action, delay_s=delay_s))
     worker = env.worker(register=False, pid=gone.pid)
     outcome = call(worker)
@@ -591,6 +626,7 @@ def test_a_duplicate_that_never_arrived_is_marked():
         {"action": "delay_request"},
         {"action": "delay_response"},
         {"action": "stop_after", "delay_s": 0},
+        {"action": "freeze_before"},
         {"method": "post"},
         {"dealy_s": 1},
     ],

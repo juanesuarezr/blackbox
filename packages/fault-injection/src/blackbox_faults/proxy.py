@@ -240,6 +240,13 @@ def create_proxy(upstream: str, ollama: str | None = None) -> ASGIApp:
                 await _cut(receive, send)
                 if not delay_s:
                     return
+            if action == "freeze_before":
+                entry["signalled"] = run.signal(pid, signal.SIGSTOP)
+                try:
+                    await asyncio.sleep(delay_s + run.plan.latency_ms / 1000)
+                    return await respond(*await forward(scope, body))
+                finally:
+                    run.signal(pid, signal.SIGCONT)
             if action in ("kill_before", "delay_request"):
                 await asyncio.sleep(delay_s)
 

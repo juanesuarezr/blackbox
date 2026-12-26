@@ -23,7 +23,7 @@ import yaml
 from blackbox_demo.agent import STEPS
 from blackbox_demo.runtimes import POLICY, Api, BlackboxRuntime, Mode, Settings, Variant
 from blackbox_demo.supervisor import Environment, _serve, environment, new_order, supervise
-from blackbox_demo.worker import DONE, EXIT_CODES, NONDETERMINISTIC, TRY_LATER
+from blackbox_demo.worker import DONE, EXIT_CODES, NONDETERMINISTIC, STORE_UNAVAILABLE, TRY_LATER
 from blackbox_faults.plan import FOREVER, Fault
 from blackbox_faults.proxy import create_proxy
 
@@ -384,6 +384,23 @@ def test_frozen_worker_cannot_overwrite_successor(env, mode):
     assert counts(env.ledger(order["po_id"])) == [1, 1, 1]
 
 
+@pytest.mark.parametrize("mode, payments", [("idempotent", 1), ("queryable", 2)])
+def test_worker_frozen_before_its_payment_takes_effect(env, mode, payments):
+    """The documented limit: it wakes up after its successor looked the payment up, found nothing
+    and paid. No lease can call back a request that was already sent."""
+    fault = on_payment("freeze_before", delay_s=2.5)
+    token, order = uuid.uuid4().hex, new_order()
+    env.plan(token, fault)
+    with ThreadPoolExecutor() as pool:
+        running = pool.submit(supervise, "blackbox", mode, order, token, env.settings)
+        wait_until(lambda: any(entry["signalled"] for entry in env.log(token)))
+        successor = supervise("blackbox", mode, order, token, env.settings)
+        frozen = running.result()
+    env.settle(token, fault)
+    assert frozen.claimed_success and successor.claimed_success
+    assert counts(env.ledger(order["po_id"])) == [payments, 1, 1]
+
+
 @pytest.mark.parametrize("mode", MODES)
 def test_two_runs_same_order_pay_once(env, mode):
     order, tokens = new_order(), [uuid.uuid4().hex, uuid.uuid4().hex]
@@ -433,6 +450,20 @@ def test_late_arrival_also_duplicates_with_checkpoint_lookup(env):
 
 
 # Postgres going away
+
+
+@pytest.mark.parametrize("variant", ["checkpoint", "checkpoint_lookup", "blackbox"])
+def test_no_postgres_is_told_apart_from_waiting(env, variant):
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        port = sock.getsockname()[1]
+    settings = replace(env.settings, dsn=f"postgresql://x:x@127.0.0.1:{port}/x")
+    token = uuid.uuid4().hex
+    env.plan(token)
+    out = supervise(variant, "opaque", new_order(), token, settings, deadline_s=8)
+    assert STORE_UNAVAILABLE in out.exit_codes
+    assert set(out.exit_codes) <= {STORE_UNAVAILABLE, KILLED}  # killed by the deadline
+    assert out.restarts == out.exit_codes.count(KILLED)
+    assert not out.claimed_success and not out.needs_human
 
 
 @pytest.fixture(scope="module")

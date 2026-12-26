@@ -206,7 +206,7 @@ The dashboard reads this schema. The numbers of this example are invented, to sh
 
 ```json
 {"schema_version": 1, "generated_at": "2026-01-01T00:00:00+00:00",
- "publishable": true, "runs_per_cell": 100, "total_runs": 10800, "harness_errors": 0,
+ "publishable": true, "unpublishable_reasons": [], "runs_per_cell": 100, "total_runs": 10800, "harness_errors": 0,
  "commit": "0000000000000000000000000000000000000000", "model": "scripted-deterministic",
  "environment": {"os": "…", "cpu": "…", "python": "…", "postgres": "…"},
  "disclosures": ["ERP and email are idempotent with every kind of provider."],
@@ -220,6 +220,7 @@ The dashboard reads this schema. The numbers of this example are invented, to sh
    "false_success": {"k": 10, "low": 0.299, "high": 0.701},
    "needs_human": {"k": 0, "low": 0.0, "high": 0.161},
    "nondeterministic": {"k": 0, "low": 0.0, "high": 0.161},
+   "gave_up": {"k": 0, "low": 0.0, "high": 0.161},
    "recovery_ms": {"n": 20, "p50": 1500.0, "p95": 2500.0},
    "duration_ms": {"p50": 3000.0, "p95": 4000.0},
    "db_writes_p50": 40}]}
@@ -239,12 +240,15 @@ The dashboard reads this schema. The numbers of this example are invented, to sh
   - `false_success`: the agent claimed success, and the ledgers do not show a completed run.
   - `needs_human`: it stopped to ask a person. It does not include `nondeterministic`.
   - `nondeterministic`: a BLACKBOX run that ended as `NONDETERMINISTIC`, which is a failure.
+  - `gave_up`: it ended without claiming success, and is in neither of the previous two.
 - `recovery_ms`: from the fault to the end, over the `n` runs that recovered. Null if there are none.
   `duration_ms`: the whole run. Null without valid runs. `db_writes_p50`: null if not measured.
-- `publishable: false` marks a quick run, and the page says so.
+- `publishable: false` marks results that prove nothing yet. `unpublishable_reasons` says why, in
+  phrases without a final period: uncommitted changes, too few valid runs, harness errors. The page
+  shows them.
 
 The page compares each rate of BLACKBOX with the best rival of the same cell. It is worse or better
 only if the intervals do not overlap; otherwise there is no clear difference, and only the same rate
 is a tie. Every rate worse than the best rival is still listed as a loss, and so are all duplicates, false
-successes and nondeterministic runs of BLACKBOX, whatever the rivals did. The `duration_ms` and
+successes and nondeterministic runs of BLACKBOX and the cells it never completed, whatever the rivals did. The `duration_ms` and
 `db_writes_p50` of `control` are compared too, as overhead. Cells that cannot be compared are named.

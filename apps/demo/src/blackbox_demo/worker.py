@@ -18,7 +18,8 @@ DONE = 0
 FAILED = 1  # also what Python returns for an unhandled exception
 NEEDS_HUMAN = 10
 NONDETERMINISTIC = 11  # the replay did not match the journal: a defect, and final
-TRY_LATER = 75  # nothing failed here: another worker holds the run, or Postgres is away
+STORE_UNAVAILABLE = 69  # Postgres is away, for any variant that uses it
+TRY_LATER = 75  # nothing failed here: another worker holds the run
 
 EXIT_CODES = {
     RunStatus.COMPLETED: DONE,
@@ -46,7 +47,7 @@ def work(variant: str, mode: str, order: dict, token: str, settings: Settings) -
         return DONE
     except (StoreUnavailable, psycopg.OperationalError) as error:
         print(f"{variant} {token}: Postgres is unavailable: {error}", file=sys.stderr)
-        return TRY_LATER
+        return STORE_UNAVAILABLE
     except Exception as error:
         print(f"{variant} {token}: {type(error).__name__}: {error}", file=sys.stderr)
         return FAILED

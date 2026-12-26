@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { compare, findCoverage, findLosses, findOverhead, type Cell, type Metric } from './bench'
+import { compare, countTies, findCoverage, findLosses, findOverhead, type Cell, type Metric } from './bench'
 
 // FAKE numbers, invented to test the logic. They describe no run of anything.
 type Fake = Partial<Record<Metric, [k: number, low: number, high: number]>>
@@ -11,7 +11,7 @@ const cell = (variant: string, fake: Fake, more: Partial<Cell> = {}): Cell => {
   return {
     scenario: 'fake', variant, subcase: null, mode: 'opaque', n: 100, harness_errors: 0,
     completed: rate('completed'), duplicates: rate('duplicates'), false_success: rate('false_success'),
-    needs_human: rate('needs_human'), nondeterministic: rate('nondeterministic'),
+    needs_human: rate('needs_human'), nondeterministic: rate('nondeterministic'), gave_up: rate('gave_up'),
     recovery_ms: null, duration_ms: null, db_writes_p50: null, ...more,
   }
 }
@@ -31,7 +31,8 @@ test('BLACKBOX is compared with the best rival, whatever they are and however ma
 })
 
 test('a lower rate wins where lower is better', () => {
-  const cells = [cell('one', { duplicates: [60, 0.5, 0.69] }), cell('blackbox', {})]
+  const completed: Fake = { completed: [100, 0.96, 1] }
+  const cells = [cell('one', { ...completed, duplicates: [60, 0.5, 0.69] }), cell('blackbox', completed)]
   expect(find(cells, 'duplicates')).toMatchObject({ result: 'better' })
   expect(findLosses(compare(cells))).toEqual([])
 })
@@ -43,10 +44,27 @@ test('a tie in duplicates is still listed, a tie without any is not', () => {
   ])
 })
 
+test('a cell that BLACKBOX never completed is listed, even if no rival did', () => {
+  const none = [cell('one', {}), cell('blackbox', {})]
+  expect(findLosses(compare(none))).toMatchObject([{ metric: 'completed', result: 'tied' }])
+  expect(findLosses(compare([cell('one', {}), cell('blackbox', {}, { n: 0 })]))).toEqual([])
+})
+
+test('giving up is worse than not doing it', () => {
+  const cells = [cell('one', {}), cell('blackbox', { gave_up: [100, 0.96, 1] })]
+  expect(find(cells, 'gave_up')).toMatchObject({ result: 'worse' })
+})
+
+test('ties are told apart by their rate', () => {
+  const at = (k: number, scenario: string) => ['one', 'blackbox'].map((v) => cell(v, { completed: [k, 0, 1] }, { scenario }))
+  const all = compare([...at(0, 'a'), ...at(100, 'b'), ...at(0, 'c')]).filter((c) => c.metric === 'completed')
+  expect(countTies(all)).toEqual([{ rate: 1, count: 1 }, { rate: 0, count: 2 }])
+})
+
 test('different scenarios, subcases and empty cells are never compared', () => {
   const own = cell('blackbox', { completed: [50, 0.4, 0.6] })
   const best: Fake = { completed: [100, 0.96, 1] }
-  expect(compare([own, cell('one', best, { scenario: 'other' }), cell('one', best, { subcase: 'late' }), cell('one', best, { n: 0 })]).map((c) => c.result)).toEqual(Array(5).fill('none'))
+  expect(compare([own, cell('one', best, { scenario: 'other' }), cell('one', best, { subcase: 'late' }), cell('one', best, { n: 0 })]).map((c) => c.result)).toEqual(Array(6).fill('none'))
 })
 
 test('every harm of BLACKBOX is listed: better than its rivals, without them, or without valid runs', () => {
@@ -54,6 +72,7 @@ test('every harm of BLACKBOX is listed: better than its rivals, without them, or
   const rival: Fake = { duplicates: [60, 0.5, 0.69], false_success: [60, 0.5, 0.69] }
   const harms = (cells: Cell[]) => findLosses(compare(cells)).map((c) => c.metric).sort()
   const all = ['duplicates', 'false_success', 'nondeterministic']
+  own.completed = rival.completed = [40, 0.31, 0.5]
   expect(harms([cell('one', rival), cell('blackbox', own)])).toEqual(all)
   expect(harms([cell('one', rival, { n: 0 }), cell('blackbox', own)])).toEqual(all)
   expect(harms([cell('blackbox', own)])).toEqual(all)

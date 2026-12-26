@@ -32,6 +32,7 @@ from psycopg import sql
 
 from blackbox_demo.runtimes import Settings
 from blackbox_demo.supervisor import Environment, Outcome, environment, new_order, supervise
+from blackbox_demo.worker import STORE_UNAVAILABLE
 from blackbox_engine.store import Store
 
 from . import report
@@ -39,19 +40,23 @@ from .scenarios import Case, Cell, cells, false_timeouts, plan_for, score
 
 DSN = os.environ.get("BLACKBOX_DSN", "postgresql://blackbox:blackbox@127.0.0.1:54329/blackbox")
 STAMP = ("commit", "dirty", "environment")  # what every line of a file must share
+CLOCK_DRIFT_S = 0.1  # NTP corrects a few ms in one run; more is a sleep or a changed clock
 
 
 # One run
 
 
 def run_cell(env: Environment, cell: Cell, db: psycopg.Connection | None = None) -> dict:
-    """Run one cell and score it. With `db`, also count what it writes in the database."""
+    """Run one cell and score it. `db` tells whether Postgres stayed up, and counts what control
+    writes: only control runs alone, and the rows of other runs would be counted too."""
     case = plan_for(cell.scenario, cell.seed)
     order = new_order()
     tokens = [uuid.uuid4().hex for _ in range(2 if case.workers == "rival" else 1)]
     outcomes, log, ledger, metrics, writes, errors = [], [], None, None, None, []
+    counted = db is not None and cell.scenario == "control"
+    offset = _clock_offset()
     try:
-        before = _written(db, env.settings.schema) if db else 0
+        before = _written(db, env.settings.schema) if counted else 0
         for token in tokens:
             env.plan(token, *case.plan.faults, latency_ms=case.plan.latency_ms)
         outcomes = _supervise(env, case, cell, order, tokens)
@@ -65,10 +70,18 @@ def run_cell(env: Environment, cell: Cell, db: psycopg.Connection | None = None)
         log = [_compact(entry, run) for run, entries in enumerate(logs) for entry in entries]
         ledger = env.ledger(order["po_id"])
         errors += _not_as_planned(case, log, env.settings.client_timeout)
+        if any(STORE_UNAVAILABLE in outcome.exit_codes for outcome in outcomes):
+            errors.append("Postgres was unavailable to a worker")
         if db:
+            db.execute("SELECT 1")  # fails if Postgres restarted, even if no worker noticed
+        if abs(_clock_offset() - offset) > CLOCK_DRIFT_S:
+            errors.append("the clock jumped or the machine slept")
+        if counted:
             writes = _written(db, env.settings.schema) - before
         if not errors:
             metrics = asdict(score(outcomes, ledger, log))
+    except psycopg.OperationalError as error:
+        errors.append(f"Postgres was unavailable to the benchmark: {error}")
     except Exception as error:
         errors.append(f"{type(error).__name__}: {error}")
     return cell._asdict() | {
@@ -101,6 +114,11 @@ def _supervise(
         time.sleep(case.apart_s)
         second = pool.submit(run, tokens[-1])
         return [first.result(), second.result()]
+
+
+def _clock_offset() -> float:
+    """Constant while the machine is awake: the monotonic clock stops when it sleeps."""
+    return time.time() - time.monotonic()
 
 
 def _compact(entry: dict, run: int) -> dict:
@@ -151,13 +169,12 @@ def _slot(pipe: Connection, dsn: str, schema: str, stderr: str) -> None:
     os.environ["PGAPPNAME"] = schema
     with (
         environment(dsn, schema) as env,  # a SIGTERM ends it, and its workers
-        psycopg.connect(dsn, autocommit=True) as db,
         suppress(EOFError),  # the parent died
     ):
         while True:
-            cell = pipe.recv()
-            # Only control runs alone, and the rows of other runs would be counted too.
-            pipe.send(run_cell(env, cell, db if cell.scenario == "control" else None))
+            with psycopg.connect(dsn, autocommit=True) as db:
+                while not db.closed:  # by an outage, which run_cell() reported
+                    pipe.send(run_cell(env, pipe.recv(), db))
 
 
 def _run_all(
@@ -252,8 +269,11 @@ def resume(out: Path, stamp: dict) -> set[Cell]:
     """
     packed = report.packed(out)
     if packed.exists() and not out.exists():
-        with gzip.open(packed) as source, out.open("wb") as target:
+        # In one step, or after an interruption half a file would pass for all of it.
+        partial = out.with_name(out.name + ".tmp")
+        with gzip.open(packed) as source, partial.open("wb") as target:
             shutil.copyfileobj(source, target)
+        partial.replace(out)
     if not out.exists():
         return set()
     with out.open("rb+") as file:
@@ -283,6 +303,7 @@ def main() -> None:
         prog="blackbox-bench",
         description="Run the benchmark. Postgres is the one of BLACKBOX_DSN, by default that of"
         " docker-compose.yml. If it is interrupted, the same command continues where it stopped.",
+        epilog=f"Harness errors: {report.ERROR_RULE}",
     )
     parser.add_argument("--runs", type=int, default=100, help="per scenario, variant and provider")
     parser.add_argument("--parallel", type=int, default=8)

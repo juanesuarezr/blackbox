@@ -27,10 +27,11 @@ SCENARIOS = {
     " for 1 s and the client gives up after 0.5 s.",
     "duplicate_delivery": "The network delivers the payment request twice.",
     "context_loss": "The agent forgets its history right after the payment.",
-    "concurrency": "Two runs of the same order, started at the same instant (rivals_together, one"
-    " third) or 0.3 s apart (rivals_apart, one third). In the other third (frozen_worker) there is"
-    " one run: its worker freezes for 1.5, 2 or 2.5 s after its"
-    " payment took effect, and a second supervisor starts a replacement for it. Each request takes 100 ms"
+    "concurrency": "Two runs of the same order, started at the same instant"
+    " (rivals_together) or 0.3 s apart (rivals_apart). Or one run whose worker freezes for 1.5, 2 or"
+    " 2.5 s while it pays, and a second supervisor starts a replacement for it: the payment takes"
+    " effect before the freeze (frozen_after_payment), or was sent but only takes effect when the"
+    " freeze ends, and the worker wakes up to a timeout (frozen_before_payment). A quarter of the runs each. Each request takes 100 ms"
     " more, as a remote API would.",
     "model_down": "The main model answers 503 to everything.",
     "partial_failure": "The ERP answers 503 to its first 1, 2, 3 or 4 requests, after the payment.",
@@ -85,14 +86,18 @@ def plan_for(scenario: str, seed: int) -> Case:
         case "context_loss":
             return case(on_payment("clear_context"))
         case "concurrency":
-            if seed % 3 == 0:
+            if seed % 4 == 0:
                 return Case(FaultPlan(faults=[], latency_ms=100), "rivals_together", "rival")
-            if seed % 3 == 1:
+            if seed % 4 == 1:
                 # Longer than a lookup and a payment together, so that the second can find it.
                 return Case(FaultPlan(faults=[], latency_ms=100), "rivals_apart", "rival", 0.3)
             # Some wake up while the replacement is working, and others after it finished.
-            freeze = on_payment("stop_after", delay_s=(1.5, 2, 2.5)[seed // 3 % 3])
-            return Case(FaultPlan(faults=[freeze], latency_ms=100), "frozen_worker", "replacement")
+            action, subcase = (
+                ("stop_after", "frozen_after_payment"),
+                ("freeze_before", "frozen_before_payment"),
+            )[seed % 4 - 2]
+            freeze = on_payment(action, delay_s=(1.5, 2, 2.5)[seed // 4 % 3])
+            return Case(FaultPlan(faults=[freeze], latency_ms=100), subcase, "replacement")
         case "model_down":
             return case(Fault(match="models/primary", action="error_503", times=FOREVER))
         case "partial_failure":
@@ -131,6 +136,7 @@ class Metrics:
     false_success: bool
     needs_human: bool
     nondeterministic: bool
+    gave_up: bool
     progress_ms: float | None
     recovery_ms: float | None
     duration_ms: float
@@ -164,6 +170,9 @@ def score(
         false_success=not right and any(out.claimed_success for out in outcomes),
         needs_human=any(out.needs_human for out in outcomes),
         nondeterministic=any(out.nondeterministic for out in outcomes),
+        gave_up=any(
+            not (out.claimed_success or out.needs_human or out.nondeterministic) for out in outcomes
+        ),
         progress_ms=progress_ms,
         recovery_ms=recovery_ms,
         duration_ms=_ms(ended_at - min(out.started_at for out in outcomes)),

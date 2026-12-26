@@ -4,7 +4,8 @@ Rules, the same for every variant:
 
 - A worker that dies or exits with FAILED is restarted at once, up to `max_restarts` times.
 - TRY_LATER means that nothing failed but the work cannot go on yet: the lease of a dead worker
-  has not expired, another run is doing the same payment, or Postgres is away. The supervisor
+  has not expired, or another run is doing the same payment. STORE_UNAVAILABLE means that Postgres
+  is away, and is treated the same. The supervisor
   starts another worker after RETRY_PAUSE, and this does not count as a restart.
 - DONE, NEEDS_HUMAN and NONDETERMINISTIC end the supervision. So does `deadline_s`, which covers
   everything and kills the worker.
@@ -34,10 +35,10 @@ from blackbox_faults.proxy import create_proxy
 
 from .runtimes import CheckpointRuntime, Mode, Settings, Variant
 from .services import create_app
-from .worker import CONFIG, DONE, NEEDS_HUMAN, NONDETERMINISTIC, TRY_LATER
+from .worker import CONFIG, DONE, NEEDS_HUMAN, NONDETERMINISTIC, STORE_UNAVAILABLE, TRY_LATER
 
 RETRY_PAUSE = 0.2
-SIGNALS = ("kill_before", "kill_after", "stop_after", "clear_context")
+SIGNALS = ("kill_before", "kill_after", "freeze_before", "stop_after", "clear_context")
 
 _terminated = threading.Event()  # for good: this process is ending
 _starting = threading.Lock()  # over _live, and between the last look at _terminated and a start
@@ -59,7 +60,7 @@ class Outcome:
 
     claimed_success: bool
     needs_human: bool
-    restarts: int  # after a crash or a failure, not after TRY_LATER
+    restarts: int  # after a crash or a failure, not after TRY_LATER or STORE_UNAVAILABLE
     started_at: float
     ended_at: float
     nondeterministic: bool  # BLACKBOX stopped because the replay did not match its journal
@@ -93,7 +94,7 @@ def supervise(
         exit_codes.append(code)
         if code in (DONE, NEEDS_HUMAN, NONDETERMINISTIC):
             break
-        if code == TRY_LATER:
+        if code in (TRY_LATER, STORE_UNAVAILABLE):
             time.sleep(RETRY_PAUSE)
         elif restarts < max_restarts:
             restarts += 1

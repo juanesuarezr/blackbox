@@ -3,6 +3,7 @@ import { usePoll } from './api'
 import {
   cellKey,
   compare,
+  countTies,
   findCoverage,
   findLosses,
   findOverhead,
@@ -41,7 +42,7 @@ const Missing = () => (
       This server has no results file, so there is nothing to show. Once the benchmark has run, this page lists first where
       BLACKBOX does worse, and then every rate with its 95% interval.
     </p>
-    <pre tabIndex={0}>uv run blackbox-bench --runs 100 --parallel 8</pre>
+    <pre tabIndex={0}>uv run blackbox-bench --runs 100 --out benchmarks/results/full.jsonl</pre>
   </div>
 )
 
@@ -60,7 +61,7 @@ function Results({ summary }: { summary: Summary }) {
       </div>
       {!summary.publishable && (
         <Notice tone="warn" title="Not publishable">
-          This was a quick run, with too few runs per cell to draw conclusions.
+          {summary.unpublishable_reasons.join('. ')}.
         </Notice>
       )}
       {summary.harness_errors > 0 && (
@@ -119,7 +120,7 @@ function Losses({ losses, overhead, names }: { losses: Comparison[]; overhead: O
       <h3>Rates</h3>
       <p className="hint">
         Every rate worse than the best rival, even if the difference is not clear, and every duplicate, false success or lost replay of
-        BLACKBOX, even if a rival had more. The worst first.
+        BLACKBOX and every scenario it never completed, even if no rival did better. The worst first.
       </p>
       {losses.length === 0 ? (
         <p>None in these results.</p>
@@ -212,13 +213,13 @@ const RESULTS = {
   better: { label: 'Better', tone: 'ok', icon: 'check' },
 } as const
 
-const Compared = ({ result, gap }: Comparison) => {
+const Compared = ({ result, gap, own, metric }: Comparison) => {
   if (result === 'none') return <Mark tone="plain">Nothing to compare</Mark>
   const { label, tone, icon } = RESULTS[result]
   const points = `${(Math.abs(gap) * 100).toFixed(1)} points ${gap < 0 ? 'worse' : 'better'}`
   return (
     <Mark tone={tone} icon={icon}>
-      {result === 'tied' ? label : result === 'unclear' ? `${label}: ${points}, intervals overlap` : `${label} by ${points.split(' ', 2).join(' ')}`}
+      {result === 'tied' ? `${label} at ${percent(rate(own, metric))}` : result === 'unclear' ? `${label}: ${points}, intervals overlap` : `${label} by ${points.split(' ', 2).join(' ')}`}
     </Mark>
   )
 }
@@ -230,7 +231,8 @@ function Balance({ comparisons, coverage: { total, missing } }: { comparisons: C
       <h2 id="balance">Summary of the rates</h2>
       <p className="hint">
         BLACKBOX against the best rival in {total - missing.length} of {total} cells, one per scenario and provider. Subcases are not
-        counted again. Worse and better only count intervals that do not overlap. A tie is the same rate.
+        counted again. Worse and better only count intervals that do not overlap. A tie is the same rate, and the
+        table says which.
       </p>
       {missing.length > 0 && (
         <Notice tone="warn" title={`${plural(missing.length, 'cell')} missing from this summary`}>
@@ -250,16 +252,20 @@ function Balance({ comparisons, coverage: { total, missing } }: { comparisons: C
             </tr>
           </thead>
           <tbody>
-            {OPTIONS.map(({ value, label }) => (
-              <tr key={value}>
-                <td>{label}</td>
-                {columns.map(([key]) => (
-                  <td key={key} className="r">
-                    {comparisons.filter((c) => c.metric === value && c.result === key).length}
-                  </td>
-                ))}
-              </tr>
-            ))}
+            {OPTIONS.map(({ value, label }) => {
+              const mine = comparisons.filter((c) => c.metric === value)
+              const ties = countTies(mine).map((t) => `${t.count} at ${percent(t.rate)}`)
+              return (
+                <tr key={value}>
+                  <td>{label}</td>
+                  {columns.map(([key]) => (
+                    <td key={key} className="r">
+                      {(key === 'tied' && ties.join(', ')) || mine.filter((c) => c.result === key).length}
+                    </td>
+                  ))}
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       </div>

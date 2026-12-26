@@ -15,6 +15,11 @@ export const METRICS = {
     better: 'low',
     hint: 'The replay did not match the journal and the run was abandoned. Only BLACKBOX can fail this way.',
   },
+  gave_up: {
+    label: 'Gave up',
+    better: 'low',
+    hint: 'It ended without claiming success and without asking a person: somebody has to notice and finish it.',
+  },
 } as const
 export type Metric = keyof typeof METRICS
 
@@ -45,6 +50,7 @@ export interface Summary {
   schema_version: 1
   generated_at: string
   publishable: boolean
+  unpublishable_reasons: string[]
   runs_per_cell: number
   total_runs: number
   harness_errors: number
@@ -89,11 +95,23 @@ export function compare(cells: Cell[]): Comparison[] {
 
 const HARMS: Metric[] = ['duplicates', 'false_success', 'nondeterministic']
 
-/** What BLACKBOX has to answer for: every rate below the best rival, and every harm it did, whoever did more. */
+const neverCompleted = ({ metric, own }: Comparison) => metric === 'completed' && own.n > 0 && own.completed.k === 0
+
+/** What BLACKBOX has to answer for: every rate below the best rival, every harm it did, and every cell
+ *  it never completed, whatever the rivals did. */
 export function findLosses(comparisons: Comparison[]): Comparison[] {
   return comparisons
-    .filter((c) => c.gap < 0 || (HARMS.includes(c.metric) && c.own[c.metric].k > 0))
+    .filter((c) => c.gap < 0 || neverCompleted(c) || (HARMS.includes(c.metric) && c.own[c.metric].k > 0))
     .sort((a, b) => a.gap - b.gap)
+}
+
+/** How many ties there are at each rate, the highest first: all succeeding is not all failing. */
+export function countTies(comparisons: Comparison[]): { rate: number; count: number }[] {
+  const counts = new Map<number, number>()
+  for (const { result, own, metric } of comparisons) {
+    if (result === 'tied') counts.set(rate(own, metric), (counts.get(rate(own, metric)) ?? 0) + 1)
+  }
+  return [...counts].map(([rate, count]) => ({ rate, count })).sort((a, b) => b.rate - a.rate)
 }
 
 /** Scenarios with a provider, without subcases, and why some have no comparison. */

@@ -17,6 +17,7 @@ import pytest
 from blackbox_bench import report, runner
 from blackbox_bench.scenarios import MODES, SCENARIOS, VARIANTS, Case, Cell, cells, false_timeouts, plan_for, score
 from blackbox_demo.supervisor import Outcome, environment
+from blackbox_demo.worker import STORE_UNAVAILABLE
 from blackbox_faults.plan import FOREVER, Fault, FaultPlan
 
 STAMP = {"commit": "c", "dirty": False, "environment": {"client_timeout": "0.5 s"}}
@@ -56,7 +57,9 @@ def test_subcases_have_their_exact_share():
 
     assert len(share("server_crash")) == 10 and set(share("server_crash").values()) == {10}
     assert share("api_timeout") == {"payments": 34, "erp": 33, "emails": 33}
-    assert share("concurrency") == {"rivals_together": 34, "rivals_apart": 33, "frozen_worker": 33}
+    assert share("concurrency") == dict.fromkeys(
+        ["rivals_together", "rivals_apart", "frozen_after_payment", "frozen_before_payment"], 25
+    )
     assert set(share("partial_failure").values()) == {25}
     assert share("unknown_outcome") == {"lost_response": 80, "late_arrival": 20}
     # The quick mode meets every call that can crash.
@@ -98,6 +101,18 @@ def test_score(out, books, completed, duplicates, false_success):
 def test_nondeterministic_is_not_a_request_for_help():
     metrics = score([outcome(claimed=False, nondeterministic=True)], ledger())
     assert metrics.nondeterministic and not metrics.needs_human and not metrics.completed
+
+
+def test_giving_up_is_neither_success_nor_a_request_for_help():
+    def gave_up(*outs, books=ledger()):
+        return score(outs, books).gave_up
+
+    lost = outcome(claimed=False)
+    assert gave_up(lost) and gave_up(lost, books=ledger(0, 0, 0))
+    assert gave_up(outcome(), lost)  # the strictest rule again
+    assert not gave_up(outcome()) and not gave_up(outcome(), books=ledger(2))
+    assert not gave_up(outcome(claimed=False, human=True))
+    assert not gave_up(outcome(claimed=False, nondeterministic=True))
 
 
 def test_two_runs_of_an_order_are_scored_by_the_strictest_rule():
@@ -148,6 +163,7 @@ def test_recovery_from_a_fault_on_the_last_step_or_on_the_model():
         (request("/quotes", 1, status=None, fault="clear_context", signalled=True), 1),
         (request("/quotes", 1, status=None, ms=1000, fault="delay_response"), 0),
         (request("/quotes", 1, ms=2500, fault="stop_after", signalled=True), 0),
+        (request("/quotes", 1, ms=2500, fault="freeze_before", signalled=True), 0),
     ],
 )
 def test_false_timeouts(entry, expected):
@@ -205,6 +221,22 @@ def test_comparison_with_the_best_rival(own, rivals, expected):
     assert set(results.values()) == {"tie"}
 
 
+def test_ties_tell_all_succeeded_from_all_failed_and_failures_are_losses():
+    summary = report.summarize(list(records(1)))
+    for cell in summary["cells"]:
+        if cell["scenario"] == "duplicate_delivery" and cell["mode"] == "opaque":
+            cell["completed"] = report._rate(0, 1)
+    text = report.render(summary, list(records(1)), "x")
+    losses, rest = text.split("## 2. ")
+    ties, rest = rest.split("## 3. ")
+    wins = rest.split("## 4. ")[0]
+    never = losses.split("### Cells where BLACKBOX never completed")[1].split("###")[0]
+    assert "| duplicate_delivery | opaque |" in never and "| control |" not in never
+    assert re.search(r"\| completed \| 0/1 \(.*\) \| duplicate_delivery opaque \|", ties)
+    assert re.search(r"\| completed \| 1/1 \(.*\) \| control idempotent, ", ties)
+    assert "recover" not in wins  # speed has no interval, so it cannot be a win
+
+
 def test_fewer_duplicates_are_better():
     rates = {metric: report._rate(0, 100) for metric in report.RATES}
     base = {"scenario": "s", "subcase": None, "mode": "m", "n": 100} | rates
@@ -242,10 +274,23 @@ def test_only_a_complete_and_clean_matrix_is_publishable(tmp_path):
     failed = [full[0] | {"harness_error": "the machine was slow | very", "metrics": None}, *full[1:]]
     for bad in (full[1:], failed, list(records(dirty=True))):
         summary = report.summarize(bad)
-        assert not summary["publishable"]
+        assert not summary["publishable"] and summary["unpublishable_reasons"]
         text = report.render(summary, bad, "x")
         assert text.index("NOT PUBLISHABLE") < text.index("## 1. Where BLACKBOX loses")
+    assert report.summarize(full)["unpublishable_reasons"] == []
+    dirty = report.summarize(list(records(dirty=True)))
+    assert dirty["unpublishable_reasons"] == ["the code had uncommitted changes"]
     # A harness error leaves the rates but not the report.
+    summary = report.summarize(failed)
+    assert summary["unpublishable_reasons"] == [
+        "1 of 108 cells have fewer than 100 valid runs, the smallest 99",
+        "1 of those cells lost runs to harness errors",
+    ]
+    # The rule for them: one more seed for every cell, and the error stays.
+    more = [failed[0], *list(records(101))[1:]]
+    summary = report.summarize(more)
+    assert summary["publishable"] and summary["harness_errors"] == 1
+    assert "the machine was slow / very" in report.render(summary, more, "x")
     summary = report.summarize(failed)
     assert summary["harness_errors"] == 1 and summary["total_runs"] == 10_800
     key = (failed[0]["scenario"], None, failed[0]["mode"], failed[0]["variant"])
@@ -279,7 +324,28 @@ def test_the_summary_has_what_the_dashboard_reads():
 # The file
 
 
-def test_resume_keeps_whole_lines_and_refuses_other_conditions(tmp_path):
+def interrupted_copy(source, target):
+    target.write(source.readline())
+    raise KeyboardInterrupt
+
+
+def test_a_quick_run_does_not_replace_a_published_report(tmp_path):
+    def raw(name, runs):
+        path = tmp_path / name
+        path.write_text("".join(json.dumps(record) + "\n" for record in runs))
+        return report.write(path)
+
+    main = [tmp_path / "summary.json", tmp_path / "REPORT.md"]
+    assert raw("quick.jsonl", records(1)) == main
+    assert raw("full.jsonl", records()) == main  # better than the quick one
+    published = [path.read_text() for path in main]
+    other = raw("later.jsonl", records(1))
+    assert other == [tmp_path / "later.summary.json", tmp_path / "later.REPORT.md"]
+    assert [path.read_text() for path in main] == published
+    assert not json.loads(other[0].read_text())["publishable"]
+
+
+def test_resume_keeps_whole_lines_and_refuses_other_conditions(tmp_path, monkeypatch):
     out = tmp_path / "raw.jsonl"
     assert runner.resume(out, STAMP) == set()
     lines = [json.dumps(record) + "\n" for record in records(1)]
@@ -289,9 +355,13 @@ def test_resume_keeps_whole_lines_and_refuses_other_conditions(tmp_path):
     for key, value in (("commit", "other"), ("dirty", True), ("environment", {})):
         with pytest.raises(SystemExit, match=key):
             runner.resume(out, STAMP | {key: value})
-    # A finished file can still grow.
+    # A finished file can still grow, and losing it halfway through unpacking loses nothing.
     packed = runner.pack(out)
     assert not out.exists() and len(report.load(packed)) == 2
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(runner.shutil, "copyfileobj", interrupted_copy)
+        runner.resume(out, STAMP)
+    assert not out.exists()
     assert runner.resume(out, STAMP) == done and out.read_text() == lines[0] + lines[1]
 
 
@@ -302,6 +372,35 @@ def test_a_fault_that_does_not_happen_is_a_harness_error(dsn, schema, monkeypatc
         record = runner.run_cell(env, Cell("model_down", 0, "opaque", "direct"))
     assert record["harness_error"] == "error_503 fired 0 times, not 1"
     assert record["metrics"] is None and record["ledger"]["payments"] and record["log"]
+
+
+def run_control(dsn, schema, db=None):
+    with environment(dsn, schema) as env:
+        return runner.run_cell(env, Cell("control", 0, "opaque", "direct"), db)
+
+
+def test_a_postgres_outage_is_a_harness_error(dsn, schema, monkeypatch):
+    def away(*args):
+        return Outcome(True, False, 0, 100, 110, False, [STORE_UNAVAILABLE, 0])
+
+    monkeypatch.setattr(runner, "supervise", away)
+    record = run_control(dsn, schema)
+    assert "Postgres" in record["harness_error"] and record["metrics"] is None
+
+
+def test_a_postgres_restart_is_a_harness_error_for_every_variant(dsn, schema):
+    """The workers retry through a short one, and direct does not even notice."""
+    with psycopg.connect(dsn, autocommit=True) as db, psycopg.connect(dsn, autocommit=True) as other:
+        other.execute("SELECT pg_terminate_backend(%s)", [db.info.backend_pid])
+        record = run_control(dsn, schema, db)
+    assert "Postgres" in record["harness_error"]
+
+
+def test_a_machine_that_slept_is_a_harness_error(dsn, schema, monkeypatch):
+    readings = iter([1000.0, 1000.05, 1000.0, 1002.0])
+    monkeypatch.setattr(runner, "_clock_offset", lambda: next(readings))
+    assert run_control(dsn, schema)["harness_error"] is None
+    assert "clock" in run_control(dsn, schema)["harness_error"]
 
 
 def test_an_error_of_the_harness_is_kept_without_personal_data(dsn, schema, monkeypatch):

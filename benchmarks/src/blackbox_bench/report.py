@@ -42,8 +42,15 @@ RATES = {
     "false_success": (False, "false success"),
     "needs_human": (False, "needed a person"),
     "nondeterministic": (False, "nondeterministic"),
+    "gave_up": (False, "gave up"),
 }
 HARMS = ("duplicates", "false_success", "nondeterministic")
+
+ERROR_RULE = (
+    "a run with a harness error is never retried. If a cell is left with fewer than 100 valid runs, the"
+    " same command with --runs 101 adds one more seed to every cell of every variant, and so on. The"
+    " error stays in the file and in the report. This rule was set before the full run."
+)
 
 DISCLOSURES = [
     "The checkpoint variant never asks the provider whether a payment exists. Many real systems do.",
@@ -55,16 +62,27 @@ DISCLOSURES = [
     "Only the payment provider changes between modes. The ERP and the email are always idempotent, so"
     " a repeated call to them does no harm to the variants that send a key.",
     "The model is a script and not an LLM. This measures the infrastructure around an agent, not an agent.",
-    "The authors of BLACKBOX chose settles_within (1 s) and the late arrival (2 s), so a late payment"
-    " always breaks the promise that BLACKBOX was given. With a larger settles_within it would have"
-    " waited longer and not paid twice; with any later arrival it would fail in the same way.",
+    "The authors of BLACKBOX chose settles_within (1 s) and the late arrival (2 s), so with a queryable"
+    " provider a late payment always breaks the promise that BLACKBOX was given. With a settles_within"
+    " above 2 s it would have waited longer and not paid twice; with a later arrival it would fail in the"
+    " same way.",
+    "The authors chose the split of unknown_outcome: 80% lost answers and 20% late arrivals. Its total"
+    " depends on that split, so read the subcases.",
+    "The authors chose freezes of 1.5 to 2.5 s so that they outlast the 1 s lease of BLACKBOX. A shorter"
+    " one would end before the replacement could take over.",
+    "A lease cannot call back a request that was already sent. When a worker freezes after it saved its"
+    " intention and before the payment takes effect, and the provider is queryable but not idempotent,"
+    " its replacement finds no payment and pays again. BLACKBOX then pays twice and claims success, as"
+    " the subcase frozen_before_payment shows.",
     "BLACKBOX is slower to recover from a crash, because it first waits for the lease of the dead"
     " worker to expire: up to 1 s here, and 10 s with the default of the SDK.",
     "With an opaque provider BLACKBOX stops and asks a person whenever a payment is in doubt, even when"
     " nothing was charged. Nobody answers in this benchmark, so those runs never complete.",
-    "BLACKBOX can claim success over two payments: when the network delivers a payment request twice,"
-    " or when it arrives late, and the provider is not idempotent.",
-    "The direct variant has no fallback model and no retries by design, so it cannot survive model_down.",
+    "BLACKBOX can claim success over two payments: with a queryable or opaque provider, when the network"
+    " delivers a payment request twice; and with a queryable one, also when the request arrives late or"
+    " its worker freezes before it takes effect.",
+    "The direct variant sends no idempotency key, so even an idempotent provider, the ERP and the email"
+    " cannot recognize its repeated requests. It also has no fallback model and no retries by design, so it cannot survive model_down.",
     "Everything ran on one machine, with simulated services and a proxy that injects the faults."
     " Real networks and providers fail in more ways.",
     "The faults are planned and the agent is scripted, so the runs of a cell are close to repetitions."
@@ -74,7 +92,10 @@ DISCLOSURES = [
     " together, both runs look before either pays; apart, the second one finds the payment. Read the"
     " subcases, because the total only reflects how many runs of each kind there are.",
     "The supervisor is the same for all: it restarts a failed worker at once, up to 5 times, and gives"
-    " up after 30 s.",
+    " up after 30 s. A worker that exits to try later, because another one holds the run or the payment,"
+    " is started again after 0.2 s and does not count as a restart. Only BLACKBOX does that.",
+    "The report compares hundreds of rates and does not correct for it, so a single difference can be"
+    " chance, above all in the small subcases.",
 ]
 
 DEFINITIONS = {
@@ -85,6 +106,9 @@ DEFINITIONS = {
     "needed a person": "it stopped to ask a person. Nobody answers in the benchmark.",
     "nondeterministic": "BLACKBOX stopped because the replay did not match its journal. It is a failure"
     " of BLACKBOX, and not counted as a request for help.",
+    "gave up": "it ended without claiming success, without asking a person and without being"
+    " nondeterministic: it failed after all its restarts, or ran out of time. Together with the runs that"
+    " needed a person or were nondeterministic, these are the ones that somebody has to finish by hand.",
     "progress": "from the moment the request with the first planned fault reached the proxy until the"
     " first successful answer of a later step (inventory, quotes, payment, ERP, email). Repeating"
     " earlier steps, or the same one, is not progress. After a fault on the email, the last step, it"
@@ -176,13 +200,22 @@ def summarize(records: list[dict]) -> dict:
         key=lambda k: (order[0].index(k[0]), k[1] or "", order[1].index(k[2]), order[2].index(k[3])),
     )
     cells = [_cell(*key, groups[key]) for key in keys]
-    complete = [cell for cell in cells if cell["subcase"] is None and cell["n"] >= RUNS_TO_PUBLISH]
+    small = [cell for cell in cells if cell["subcase"] is None and cell["n"] < RUNS_TO_PUBLISH]
+    reasons = ["the code had uncommitted changes"] if records[0]["dirty"] else []
+    if small:
+        fewest = min(cell["n"] for cell in small)
+        reasons.append(
+            f"{len(small)} of {whole} cells have fewer than {RUNS_TO_PUBLISH} valid runs, the smallest {fewest}"
+        )
+    if failed := sum(cell["harness_errors"] > 0 for cell in small):
+        reasons.append(f"{failed} of those cells lost runs to harness errors")
     ended_at = max((o["ended_at"] for r in records for o in r["outcomes"]), default=0)
     return {
         "schema_version": 1,
         # Of the last run and not of now, so that the same raw file always gives the same report.
         "generated_at": datetime.fromtimestamp(ended_at, UTC).isoformat(timespec="seconds"),
-        "publishable": len(complete) == whole and not records[0]["dirty"],
+        "publishable": not reasons,
+        "unpublishable_reasons": reasons,
         "runs_per_cell": min(c["n"] + c["harness_errors"] for c in cells if c["subcase"] is None),
         "total_runs": len(records),
         "harness_errors": sum(bool(record["harness_error"]) for record in records),
@@ -226,6 +259,12 @@ def compare(cells: list[dict]) -> list[dict]:
 
 # Markdown
 
+SPEED_WARNING = (
+    "Only runs that completed have recovered, so a variant can be fast in the few it got right. These are"
+    " medians without an interval, measured while other runs shared the machine: small differences mean"
+    " nothing, and none of them is a win."
+)
+
 
 def _table(head: list[str], rows: list[list]) -> list[str]:
     if not rows:
@@ -264,6 +303,15 @@ def _comparisons(found: list[dict]) -> list[str]:
             for c in found
         ],
     )
+
+
+def _ties(ties: Iterable[dict]) -> list[str]:
+    """Grouped by the rate itself: all of them succeeding is not all of them failing."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for c in ties:
+        place = groups.setdefault((RATES[c["metric"]][1], _shown(c["own"], c["metric"])), [])
+        place.append(" ".join(_place(c["own"])))
+    return _table(["rate", "of both", "where"], [[*key, ", ".join(places)] for key, places in groups.items()])
 
 
 def _recoveries(cells: list[dict], slower: bool) -> list[str]:
@@ -310,10 +358,7 @@ def render(summary: dict, records: list[dict], raw: str) -> str:
     by_result = {r: [c for c in found if c["result"] == r] for r in ("loss", "unclear", "tie", "win")}
     lines = ["# BLACKBOX benchmark", ""]
     if not summary["publishable"]:
-        fewest = min(cell["n"] for cell in scenarios)
-        reasons = [f"some cell has only {fewest} valid runs of {RUNS_TO_PUBLISH}"] * (fewest < RUNS_TO_PUBLISH)
-        reasons += ["the code had uncommitted changes"] * summary["dirty"]
-        lines += [f"> **NOT PUBLISHABLE**: {' and '.join(reasons)}.", ""]
+        lines += [f"> **NOT PUBLISHABLE**: {'; '.join(summary['unpublishable_reasons'])}.", ""]
     lines += [
         f"{summary['total_runs']} runs, {summary['harness_errors']} harness errors. Commit"
         f" `{summary['commit']}`. Generated from `{raw}` and nothing else.",
@@ -327,6 +372,11 @@ def render(summary: dict, records: list[dict], raw: str) -> str:
         "### Rates worse than the best rival",
         "",
         *_comparisons(by_result["loss"]),
+        "### Cells where BLACKBOX never completed",
+        "",
+        "Even if no rival did either.",
+        "",
+        *_comparisons([c for c in found if c["metric"] == "completed" and not c["own"]["completed"]["k"]]),
         "### Harm that BLACKBOX did, whatever the rivals did",
         "",
         "Every cell where BLACKBOX duplicated an effect, claimed a false success or could not replay.",
@@ -349,9 +399,7 @@ def render(summary: dict, records: list[dict], raw: str) -> str:
         ),
         "### Slower to recover than the fastest rival",
         "",
-        "Only runs that completed have recovered, so a rival can be fast in the few it got right. These"
-        " are medians without an interval, measured while other runs shared the machine: small differences"
-        " mean nothing.",
+        SPEED_WARNING,
         "",
         *_recoveries(cells, slower=True),
         "## 2. Ties, and differences that are not clear",
@@ -363,22 +411,17 @@ def render(summary: dict, records: list[dict], raw: str) -> str:
         "",
         "Whole scenarios. Section 5 has the subcases.",
         "",
-        *_table(
-            ["rate", "ties"],
-            [
-                [name, ", ".join(" ".join(_place(c["own"])) for c in ties)]
-                for metric, (_, name) in RATES.items()
-                if (ties := [c for c in by_result["tie"] if c["metric"] == metric and not c["own"]["subcase"]])
-            ],
-        ),
+        *_ties(c for c in by_result["tie"] if not c["own"]["subcase"]),
+        "### As fast to recover as the fastest rival, or faster",
+        "",
+        SPEED_WARNING,
+        "",
+        *_recoveries(cells, slower=False),
         "## 3. Where BLACKBOX wins",
         "",
         "### Rates better than the best rival",
         "",
         *_comparisons(by_result["win"]),
-        "### As fast to recover as the fastest rival, or faster",
-        "",
-        *_recoveries(cells, slower=False),
         "## 4. What you should know before you trust this",
         "",
         *(f"- {line}" for line in summary["disclosures"]),
@@ -396,14 +439,16 @@ def render(summary: dict, records: list[dict], raw: str) -> str:
         "Concurrency has two supervised runs of one order, scored together as one run, with the strictest"
         " rule for every variant: it is completed only if both claim success over exactly one of each"
         " effect; it is a false success if either claims it over anything else; and it needed a person,"
-        " or was nondeterministic, if either did. It ends when the last of the two ends, so in"
-        " frozen_worker the recovery includes the freeze.",
+        " was nondeterministic or gave up, if either did. It ends when the last of the two ends, so with a"
+        " frozen worker the recovery includes the freeze.",
         "",
-        "A harness error is a run in which the planned fault did not happen as planned, or a request timed"
-        " out without a planned fault because the machine was too slow. It is out of every rate, and"
-        " listed here for every variant.",
+        "A harness error is a run in which the planned fault did not happen as planned, a request timed out"
+        " without a planned fault because the machine was too slow, Postgres was unavailable, or the machine"
+        " slept or its clock jumped. It is out of every rate, and listed here for every variant.",
         "",
         "## 7. Harness errors",
+        "",
+        f"The rule: {ERROR_RULE}",
         "",
         f"The slowest request without a planned fault took {_slowest(records):.0f} ms in the proxy. The"
         f" clients give up after {summary['environment']['client_timeout']}.",
@@ -430,9 +475,13 @@ def _slowest(records: list[dict]) -> float:
 
 
 def write(raw: Path) -> list[Path]:
+    """Next to the raw file, under its name if a published report is already there."""
     records = load(raw)
     summary = summarize(records)
     paths = [raw.parent / "summary.json", raw.parent / "REPORT.md"]
+    if not summary["publishable"] and paths[0].exists() and json.loads(paths[0].read_text())["publishable"]:
+        name = raw.name.removesuffix(".gz").removesuffix(".jsonl")
+        paths = [path.with_name(f"{name}.{path.name}") for path in paths]
     paths[0].write_text(json.dumps(summary, indent=1) + "\n")
     paths[1].write_text(render(summary, records, raw.name))
     return paths

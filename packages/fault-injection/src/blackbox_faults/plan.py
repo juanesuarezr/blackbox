@@ -14,6 +14,7 @@ Action = Literal[
     "error_503",
     "kill_before",
     "kill_after",
+    "freeze_before",
     "stop_after",
     "clear_context",
 ]
@@ -34,7 +35,11 @@ class Fault(BaseModel):
 
     Without a `method` it matches any, so a lookup counts like the action it asks about.
 
-    `delay_s` is how long delay_request, delay_response and stop_after hold. On kill_before
+    stop_after freezes the worker once its request took effect. freeze_before does it on arrival,
+    and the request takes effect when the freeze ends. In both the answer is in the socket when the
+    worker wakes up, but after freeze_before a client timeout shorter than the freeze comes first.
+
+    `delay_s` is how long delay_request, delay_response and the freezes hold. On kill_before
     it means late delivery: the worker dies at once and its request still reaches the
     upstream `delay_s` later. With 0, kill_before never forwards the request.
     """
@@ -53,11 +58,17 @@ class Fault(BaseModel):
         if self.delay_s and self.action not in (
             "delay_request",
             "delay_response",
+            "freeze_before",
             "stop_after",
             "kill_before",
         ):
             raise ValueError(f"delay_s has no effect on {self.action}")
-        if not self.delay_s and self.action in ("delay_request", "delay_response", "stop_after"):
+        if not self.delay_s and self.action in (
+            "delay_request",
+            "delay_response",
+            "freeze_before",
+            "stop_after",
+        ):
             raise ValueError(f"{self.action} does nothing without a delay_s")
         return self
 
