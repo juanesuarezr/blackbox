@@ -41,6 +41,12 @@ El proceso se mata de verdad. Los servicios y los pagos son simulados.
 
 ![Dos líneas de tiempo de la misma compra. Sin BLACKBOX, el proceso muere durante el pago, empieza de cero y paga otra vez: 2 pagos, $20,000. Con BLACKBOX, el proceso nuevo le pregunta al proveedor, encuentra el pago y continúa: 1 pago, $10,000.](docs/screenshots/live-queryable-kill.png)
 
+## Instálalo en tu proyecto
+
+    pip install blackbox-recovery
+
+Se importa como `blackbox`. Necesita Python 3.12 y un Postgres: [cómo añadirlo a un agente](README.md#add-it-to-an-agent) (en inglés).
+
 ## Lo que no promete
 
 - **No garantiza "exactamente una vez".** Eso depende también del proveedor.

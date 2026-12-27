@@ -19,7 +19,7 @@ If it finds the first note without the second, it does not guess. What it does n
 - **Opaque** provider: it can do neither, so BLACKBOX stops and asks a person.
 
 > **Status: an early core, not production-ready.** Version 0.1.0. It has no authentication, no
-> `async` support and no SDK for other languages. It is not on PyPI.
+> `async` support and no SDK for other languages.
 
 ## See it
 
@@ -46,8 +46,14 @@ has it, and otherwise a script; the page says which.
 
 ## Add it to an agent
 
-It is not on PyPI, so for now try it inside a clone, with its Postgres running: see [Development](#development).
-To run something now, use the examples: [one agent](examples/financial-agent/main.py) and
+    pip install blackbox-recovery
+
+It is [on PyPI](https://pypi.org/project/blackbox-recovery/) and is imported as `blackbox`. It needs Python 3.12 and a
+Postgres. For a local one:
+
+    docker run -d -p 127.0.0.1:54329:5432 -e POSTGRES_USER=blackbox -e POSTGRES_PASSWORD=blackbox postgres:17
+
+To run something now, use the examples in a clone, set up as in [Development](#development): [one agent](examples/financial-agent/main.py) and
 [two that compete for one order](examples/multi-agent/main.py).
 
 The code below shows the shape. `bank.example` is not a real bank: put your provider there.
@@ -86,6 +92,8 @@ bb.start(purchase_agent, {"po_id": "PO-1", "amount_usd": 10_000}, run_id="PO-1")
 A YAML [policy](docs/architecture.md#policies) can also deny a call or ask a person first.
 
 ### With LangGraph
+
+    pip install "blackbox-recovery[langgraph]"
 
 ```python
 from blackbox.langgraph import protect
